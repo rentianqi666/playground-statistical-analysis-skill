@@ -40,6 +40,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--paired", action="store_true", help="treat the two measures as paired (needs --pair-col)")
     parser.add_argument("--pair-col", default=None, help="subject id column for paired designs")
     parser.add_argument("--paired-with", default=None, help="second measure column for paired designs")
+    parser.add_argument("--auto-split", choices=["none", "median", "tertile"], default="none",
+                        help="when the case asks for a comparison but the data has no group column, "
+                             "build an explicit low/high (median) or low/mid/high (tertile) split of --target "
+                             "and record it as an analyst-constructed grouping in the limitations")
     parser.add_argument("--out", default="/app/output", help="output directory")
     parser.add_argument("--seed", type=int, default=20260101, help="random seed for bootstrap CIs and jitter")
     parser.add_argument("--alpha", type=float, default=0.05)
@@ -146,6 +150,29 @@ def main(argv: list[str]) -> int:
     # outlier flags on every numeric column (kept, not removed)
     frame, outlier_meta = clean.flag_outliers(frame, numeric_columns)
 
+    # optional, explicitly declared analyst-constructed grouping (never silent)
+    auto_split_note = None
+    if args.auto_split != "none" and args.target and args.target in frame.columns:
+        source = pd.to_numeric(frame[args.target], errors="coerce")
+        valid = source.dropna()
+        if len(valid) >= 6:
+            split_name = f"__auto_split_{args.target}"
+            if args.auto_split == "median":
+                cut = float(valid.median())
+                frame[split_name] = pd.cut(source, bins=[-np.inf, cut, np.inf], labels=["low", "high"])
+            else:
+                q1, q2 = (float(v) for v in valid.quantile([1 / 3, 2 / 3]))
+                frame[split_name] = pd.cut(source, bins=[-np.inf, q1, q2, np.inf],
+                                           labels=["low", "mid", "high"])
+            frame[split_name] = frame[split_name].astype("string")
+            args.group = split_name
+            auto_split_note = (
+                f"分组变量 `{split_name}` 由分析者依 `{args.target}` 的"
+                f"{'中位数' if args.auto_split == 'median' else '三分位'}显式构造"
+                "（低/高" + ("或低/中/高" if args.auto_split == "tertile" else "") + "），"
+                "不是数据自带的实验分组；结论只描述该构造分组下的差异，不能替代随机分组推断。"
+            )
+
     # ---------- analysis plan ----------
     group_columns = [args.group] if args.group and args.group in frame.columns else []
     if not group_columns:
@@ -157,6 +184,9 @@ def main(argv: list[str]) -> int:
     limitations: list[str] = []
     human_confirmation: list[str] = []
     uncertainty: dict[str, Any] = {}
+    if auto_split_note:
+        limitations.append(auto_split_note)
+        human_confirmation.append("确认是否需要按真实实验分组（而非中位数/三分位构造）重新分析")
     analysis_frame_meta = clean.drop_incomplete(
         frame, list(dict.fromkeys(outcome_columns + group_columns))
     )[1]
@@ -167,6 +197,8 @@ def main(argv: list[str]) -> int:
         f"removed {dedupe_meta.get('exact_duplicates_removed')} exact duplicate row(s)",
         "flagged outliers with IQR+MAD (values kept)",
     ]
+    if auto_split_note:
+        change_log.append(auto_split_note)
 
     units = {str(c): io_data.detect_unit(str(c)) for c in frame.columns}
     missing_units = [c for c in outcome_columns if not units.get(c)]

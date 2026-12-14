@@ -42,6 +42,11 @@ python /skills/weekly-skill/scripts/analyze.py --input /input/data.csv \
 # D. SQLite：自动枚举表；也可显式给查询
 python /skills/weekly-skill/scripts/analyze.py --input /input/data.db \
   --sql "SELECT * FROM lab" --out /app/output --seed 20260101
+
+# E. 任务要求比较但数据没有分组列时（如只有数值特征与数值结局）：
+#    显式声明按结局中位数/三分位构造分组，结果里会写明这是分析者构造的分组
+python /skills/weekly-skill/scripts/analyze.py --input /input/data.csv \
+  --target y_col --auto-split median --out /app/output --seed 20260101
 ```
 
 运行后检查 `--out` 目录：`result.json` 是主交付物，其余文件是证据。
@@ -117,6 +122,8 @@ python /skills/weekly-skill/scripts/analyze.py --input /input/data.db \
 - 只报 p 值不合格：关键结论必须带效应量与 95% 区间。
 - `p<0.05` 只能写“有统计学差异”，不能写“证明有效/证明更大”。
 - 多重比较必须校正，不得为凑显著反复换检验。
+- 数据自带的分组变量优先；只有任务明确要求比较而数据没有分组变量时，才可用
+  `--auto-split` 构造分组，且必须在 `limitations` 写明“分组为分析者构造”。
 - 任何无法计算、无法解释、单位不明、结果异常的情况：写入 `limitations`、
   `uncertainty` 或 `human_confirmation`，`status` 至少为 `partial`，**不得静默忽略**。
 - 不虚构数据、不预置答案、不把示例结果冒充正式案例结果。
