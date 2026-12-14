@@ -1,0 +1,37 @@
+group,value,weight,notes
+control,12.1,50.2,baseline
+control,12.4,49.8,baseline
+control,11.9,51.0,baseline
+control,12.2,50.5,baseline
+control,NA,50.1,missing value
+control,12.0,50.3,baseline
+control,12.3,49.9,baseline
+control,12.1,50.2,baseline
+control,12.1,50.2,baseline
+control,15.8,50.4,outlier
+control,12.2,50.6,baseline
+control,11.8,50.0,baseline
+treatment,13.5,49.7,treatment arm
+treatment,13.9,50.2,treatment arm
+treatment,13.2,49.9,treatment arm
+treatment,?,50.4,treatment arm
+treatment,13.7,50.1,treatment arm
+treatment,14.0,49.6,treatment arm
+treatment,13.4,50.3,treatment arm
+treatment,13.6,50.0,treatment arm
+treatment,13.8,50.5,treatment arm
+treatment,13.3,49.8,treatment arm
+treatment,17.2,50.2,outlier
+treatment,13.5,49.9,treatment arm
+placebo,12.5,50.1,placebo
+placebo,12.8,50.4,placebo
+placebo,12.3,49.7,placebo
+placebo,12.6,50.2,placebo
+placebo,12.7,50.0,placebo
+placebo,12.4,50.3,placebo
+placebo,12.9,49.9,placebo
+placebo,12.5,50.1,placebo
+placebo,12.6,50.5,placebo
+placebo,12.2,49.8,placebo
+placebo,12.7,50.0,placebo
+placebo,12.5,50.2,placebo
