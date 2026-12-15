@@ -1,67 +1,78 @@
 # rigorous-case-stats
 
-可复核的科研统计分析 Skill：把一份带缺失值、重复记录、异常值和单位问题的数据，
-按“清洗留痕 → 假设检验 → 选对方法 → 效应量 + 95% CI → 结果解释”的流程做成
+可复核的科研统计分析 Skill：把一份带缺失、重复、异常值与单位问题的数据，
+按「清洗留痕 → 假设检验 → 按设计选检验 → 效应量 + 95% CI → 结果解释」做成
 能写进报告的 `result.json`。所有数字可由脚本、输入哈希与随机种子复算。
 
 面向 Playground 题目 `challenge-c0e1e220`（统计分析与结果解读）。
 
-## 快速开始
+## 30 秒入口
 
 ```bash
-# 1) 自检（15 项：7 类情形 + 确定性 + 输出契约）
-python scripts/selftest.py
+# 零参数：自动找 /input/case.json、/input/task.md、数据文件（也可在当前目录）
+python scripts/analyze.py --out /app/output --seed 20260101
 
-# 2) 跑一份数据
+# 最稳：显式变量
 python scripts/analyze.py --input examples/example_input.csv \
   --group group --target value --out ./out --seed 20260101
 
-# 3) 看结果
-cat out/result.json      # 主交付物
+# 看结果
+cat out/result.json      # 主交付物（primary_result 是唯一主检验记录）
 cat out/report.md        # 人读报告
+cat out/audit_report.json # 机器可读审计（输入/契约/QA/复现命令）
 ```
 
-输入可以是 CSV / TSV / Excel / JSON / SQLite；`--sql` 指定查询，
-`--case-json` + `--task-md` 可让脚本自动发现数据与输出契约字段。
+其它选项：`--paired --pair-col <id> --target <A> --paired-with <B>`；
+`--auto-split median|tertile`（仅当任务要求比较且无分组列）；
+`--alpha 0.01`；`--missing-codes "9999,-1"`；SQLite 用 `--input x.db --sql "..."`。
 
-## 输出
+输入支持 CSV / TSV / Excel / JSON / SQLite。失败或降级会写进 `limitations`，
+`status` 为 `complete/partial/failed`，**不会伪造缺失数字**。
 
-`result.json` 固定包含 `case_id`、`status`（`complete/partial/failed`）与：
-清洗计数、描述统计、Shapiro/Levene、推断结果、效应量与 95% CI、图、不确定性、
-限制、人工确认点、来源与 sha256、变更记录、运行清单、契约核验。
-另附 `cleaned_data.csv`、`descriptive.csv`、`inference.csv`、`cleaning_log.json`、
-`run_meta.json`、`report.md`、`figures/`、`logs/run.log`。
+## 自检与对照
+
+```bash
+python scripts/selftest.py                       # 34 项自检
+python scripts/baseline_compare.py --input examples/example_input.csv \
+  --group group --target value --out ./compare --repeats 3   # 基线 0/10 vs Skill 10/10
+python scripts/check_package.py --dir .          # 文本/体积/frontmatter/凭证
+```
+
+最近结果：自检 34/34；对照 10/10 且三次重复稳定；示例见 `examples/example_run.md`；
+测试矩阵见 `TEST_MATRIX.md`；方法决策记录见 `references/decision_log.md`。
 
 ## 设计要点
 
-- **先检验再选法**：Shapiro-Wilk + Levene；k≥3 不用两样本 t；参数与非参数并列。
-- **效应量 + 区间**：Hedges' g、均值差、η²（bootstrap CI）、rank-biserial、
-  Cramér's V、Fisher-z；区间不等于个体取值范围。
-- **缺失不做插补**：整行剔除并记录删除行数与每列缺失数；异常值标记但保留原值，
-  另给敏感性结果。
-- **单位不明就追问**：写入 `uncertainty.units_ambiguous` 与 `human_confirmation`。
-- **诚实失败**：缺依赖/小样本/零方差/全缺失/数据库失败分别降级并写明原因。
-
-## 对照（示例数据）
-
-`scripts/baseline_compare.py` 用同一输入对比“基线（未校正两两 t 检验、无清洗记录）”
-与本 Skill；检查表基线 0/10、Skill 10/10，两组原始输出并存可复核。
-详见 `examples/example_run.md` 与 `SUBMISSION.md`。
+- **主检验唯一**：`primary_result` 一个对象决定检验、统计量、p、效应量、CI 与结论；
+  别名/CSV/报告只从它派生（p=0.0 也保留）。
+- **先检验再选法**：Shapiro（n>5000 用 D'Agostino）+ Levene；k≥3 不用两样本 t；
+  配对用 `--paired`；参数与非参数并列。
+- **效应量与主检验绑定**：t→Hedges g，MW/Wilcoxon→rank-biserial，ANOVA→η²，
+  Kruskal→ε²，配对 t→Cohen's d_z；区间解释为参数估计精度。
+- **缺失不做插补**：整行剔除并计数（字典缺失码 `missing_values` 优先）；
+  异常值双规则标记但保留原值；重复编号单独报告。
+- **多重比较两层**：族内 Holm + 全案例全局 Holm（`p_global_holm`）。
+- **契约核验**：task.md 段落/表格/JSON 代码块/JSON Schema + case.json 契约键；
+  逐项检查并做数值类型检查；缺失字段如实标记。
+- **诚实失败**：SQLite 失败 → partial + 可见表；配对参数不全 → 拒绝；
+  缺 scipy → 推断 not_computable；缺 matplotlib → 图 skipped。
 
 ## 目录
 
 ```
-SKILL.md            Agent 调用说明（YAML frontmatter + 流程 + 规则）
+SKILL.md            Agent 调用说明（运行卡 + 流程 + 规则）
 SUBMISSION.md       作品说明（好任务/好作品/好效果）
+TEST_MATRIX.md      本地测试矩阵
 scripts/            analyze / selftest / baseline_compare / check_package + lib/
-references/         清洗、选法、效应量、图表、解释、数据库、schema、复现、对照、异常
+references/         清洗、选法、效应量、图表、解释、数据库、schema、复现、对照、
+                    异常、决策记录、result_schema.json
 examples/           合成最小示例（含运行记录，标注为示例）
 ```
 
 ## 环境
 
 Python ≥3.10；numpy、pandas 必需；scipy（推断）、matplotlib（图）可选，
-缺失时自动降级并在结果中说明。
+缺失时自动降级并在结果中说明；SQLite 用标准库。
 
 ## 许可
 

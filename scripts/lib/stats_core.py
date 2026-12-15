@@ -37,6 +37,14 @@ def _not_computable(reason: str) -> dict[str, Any]:
     return {"status": "not_computable", "reason": reason}
 
 
+def first_not_none(*values: Any) -> Any:
+    """Return the first value that is not None (0.0 is a valid p value and must be kept)."""
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
 def describe_numeric(series: Any, unit: str | None = None) -> dict[str, Any]:
     values = _clean(series)
     n = int(values.size)
@@ -101,7 +109,19 @@ def normality(groups: dict[str, np.ndarray]) -> dict[str, Any]:
             entry.update({"status": "not_testable", "reason": "n<3"})
             all_normal = False
         elif values.size > 5000:
-            entry.update({"status": "skipped", "reason": "n>5000 uses skewness/QQ instead"})
+            # Shapiro-Wilk is unreliable above ~5000: use D'Agostino K^2 instead, and if that
+            # cannot run the group is NOT silently counted as normal (it counts against the
+            # parametric primary test).
+            try:
+                stat, p = st.normaltest(values)
+                entry.update({"method": "D'Agostino K^2 (n>5000)", "statistic": float(stat),
+                              "p": float(p), "normal_at_alpha": bool(p > ALPHA)})
+                if not (p > ALPHA):
+                    all_normal = False
+            except Exception as exc:  # noqa: BLE001
+                entry.update({"status": "not_assessed", "reason": str(exc),
+                              "normal_at_alpha": False})
+                all_normal = False
         else:
             try:
                 stat, p = st.shapiro(values)
@@ -148,13 +168,15 @@ def hedges_g(x: np.ndarray, y: np.ndarray) -> dict[str, Any]:
     df = n1 + n2 - 2
     j = 1.0 - 3.0 / (4.0 * df - 1.0)
     g = d * j
-    se = math.sqrt((n1 + n2) / (n1 * n2) + d ** 2 / (2 * (n1 + n2)))
+    # Hedges & Olkin (1985) large-sample SE of g; the CI is g +/- t*SE(g) -- do NOT multiply
+    # the interval by J again (J is already inside g and SE).
+    se = math.sqrt((n1 + n2) / (n1 * n2) + g ** 2 / (2 * (n1 + n2)))
     tcrit = float(st.t.ppf(0.975, df))
     return {
         "name": "Hedges' g",
         "value": g,
         "direction": "positive means group 1 has the larger mean",
-        "ci95": [g - tcrit * se * j, g + tcrit * se * j],
+        "ci95": [g - tcrit * se, g + tcrit * se],
         "cohen_d": d,
         "se": se,
         "convention": "|g| 0.2 small, 0.5 medium, 0.8 large (Cohen); magnitude is field dependent",
@@ -251,6 +273,159 @@ def eta_squared_ci(groups: list[np.ndarray], seed: int = 20260101, n_boot: int =
             "method": "percentile bootstrap"}
 
 
+def epsilon_squared_ci(groups: list[np.ndarray], seed: int = 20260101, n_boot: int = N_BOOT) -> dict[str, Any]:
+    """Percentile bootstrap CI for the Kruskal-Wallis epsilon-squared effect size."""
+    if not HAVE_SCIPY:
+        return _not_computable("scipy not installed")
+    arrays = [_clean(g) for g in groups]
+    k = len(arrays)
+    n_total = sum(a.size for a in arrays)
+    if k < 3 or any(a.size < 2 for a in arrays) or n_total <= k:
+        return _not_computable("needs >=3 groups with n>=2")
+
+    def statistic(*samples: np.ndarray) -> float:
+        h = float(st.kruskal(*samples).statistic)
+        return (h - k + 1) / (n_total - k)
+
+    return bootstrap_ci(statistic, *arrays, seed=seed, n_boot=n_boot)
+
+
+def _paired_bootstrap(fn, x: np.ndarray, y: np.ndarray, seed: int = 20260101,
+                      n_boot: int = N_BOOT) -> dict[str, Any]:
+    """Bootstrap that resamples PAIRS (same index for x and y), not the two sides separately."""
+    rng = np.random.default_rng(seed)
+    index = np.arange(x.size)
+    replicates: list[float] = []
+    for _ in range(n_boot):
+        selection = rng.choice(index, size=x.size, replace=True)
+        try:
+            value = fn(x[selection], y[selection])
+        except Exception:
+            continue
+        if value is not None and math.isfinite(float(value)):
+            replicates.append(float(value))
+    if len(replicates) < max(50, n_boot // 20):
+        return _not_computable("too few bootstrap replicates")
+    low, high = np.percentile(replicates, [2.5, 97.5])
+    return {"ci95": [float(low), float(high)], "n_boot": len(replicates), "seed": seed,
+            "method": "percentile bootstrap (paired resampling)"}
+
+
+def _paired_rank_biserial(x: np.ndarray, y: np.ndarray) -> float | None:
+    diff = x - y
+    diff = diff[diff != 0]
+    if diff.size == 0:
+        return None
+    ranks = st.rankdata(np.abs(diff))
+    positive = float(ranks[diff > 0].sum())
+    negative = float(ranks[diff < 0].sum())
+    if positive + negative == 0:
+        return None
+    return (positive - negative) / (positive + negative)
+
+
+def paired_test(x: Any, y: Any, seed: int = 20260101, alpha: float | None = None) -> dict[str, Any]:
+    """Paired design: paired t-test / Wilcoxon signed-rank with effect sizes and 95% CIs.
+
+    Caller passes two equally aligned columns (measure A and measure B per subject/record).
+    Pairs with a missing side are dropped and counted; n<3 is not testable.
+    """
+    alpha = ALPHA if alpha is None else alpha
+    if not HAVE_SCIPY:
+        return _not_computable("scipy not installed")
+    a = pd.to_numeric(pd.Series(x), errors="coerce").to_numpy(dtype=float)
+    b = pd.to_numeric(pd.Series(y), errors="coerce").to_numpy(dtype=float)
+    if a.size != b.size:
+        return _not_computable("paired columns have different lengths")
+    mask = ~(np.isnan(a) | np.isnan(b))
+    xa, yb = a[mask], b[mask]
+    n = int(xa.size)
+    out: dict[str, Any] = {"design": "paired", "n_pairs": n,
+                           "n_dropped_for_missing": int((~mask).sum()), "alpha": alpha}
+    if n < 3:
+        return {**out, "status": "not_computable", "reason": "fewer than 3 complete pairs"}
+    diff = xa - yb
+    out.update({
+        "diff_mean": float(np.mean(diff)),
+        "diff_sd": float(np.std(diff, ddof=1)),
+        "diff_median": float(np.median(diff)),
+        "diff_summary": "positive difference = measure A larger than measure B",
+    })
+    normal = False
+    try:
+        if n <= 5000:
+            w, p_norm = st.shapiro(diff)
+            out["normality"] = {"test": "Shapiro-Wilk on within-pair differences",
+                                "W": float(w), "p": float(p_norm), "n": n,
+                                "normal_at_alpha": bool(p_norm > alpha)}
+        else:
+            stat, p_norm = st.normaltest(diff)
+            out["normality"] = {"test": "D'Agostino K^2 on within-pair differences",
+                                "statistic": float(stat), "p": float(p_norm), "n": n,
+                                "normal_at_alpha": bool(p_norm > alpha)}
+        normal = bool(out["normality"]["normal_at_alpha"])
+    except Exception as exc:  # noqa: BLE001
+        out["normality"] = {"status": "failed", "reason": str(exc)}
+    try:
+        tr = st.ttest_rel(xa, yb)
+        out["paired_t"] = {"t": float(tr.statistic), "df": int(n - 1), "p": float(tr.pvalue)}
+    except Exception as exc:  # noqa: BLE001
+        out["paired_t"] = {"status": "failed", "reason": str(exc)}
+    try:
+        wr = st.wilcoxon(xa, yb, zero_method="wilcox", alternative="two-sided")
+        out["wilcoxon"] = {"statistic": float(wr.statistic), "p": float(wr.pvalue),
+                           "zero_method": "wilcox", "note": "zero differences dropped by zero_method=wilcox"}
+    except Exception as exc:  # noqa: BLE001
+        out["wilcoxon"] = {"status": "failed", "reason": str(exc)}
+    sd = float(np.std(diff, ddof=1))
+    if sd > 0:
+        se = sd / math.sqrt(n)
+        tcrit = float(st.t.ppf(0.975, n - 1))
+        out["mean_difference"] = {"estimate": float(np.mean(diff)),
+                                  "ci95": [float(np.mean(diff) - tcrit * se),
+                                           float(np.mean(diff) + tcrit * se)],
+                                  "se": se, "df": n - 1,
+                                  "method": "paired t CI for the mean within-pair difference"}
+        dz = float(np.mean(diff)) / sd
+        se_dz = math.sqrt(1.0 / n + dz ** 2 / (2.0 * n))
+        out["effect_size_dz"] = {
+            "name": "Cohen's d_z (paired)",
+            "value": dz,
+            "ci95": [dz - tcrit * se_dz, dz + tcrit * se_dz],
+            "se": se_dz,
+            "direction": "positive means measure A larger than measure B",
+        }
+    else:
+        out["mean_difference"] = _not_computable("within-pair differences have zero SD")
+    try:
+        med_ci = _paired_bootstrap(lambda aa, bb: float(np.median(aa - bb)), xa, yb, seed=seed)
+        out["median_difference"] = {"estimate": float(np.median(diff)), "ci95": med_ci.get("ci95"),
+                                    "method": med_ci.get("method")}
+    except Exception as exc:  # noqa: BLE001
+        out["median_difference"] = {"status": "failed", "reason": str(exc)}
+    rb_value = _paired_rank_biserial(xa, yb)
+    if rb_value is not None:
+        rb_ci = _paired_bootstrap(_paired_rank_biserial, xa, yb, seed=seed)
+        out["rank_biserial"] = {"name": "matched-pairs rank-biserial r", "value": float(rb_value),
+                                "ci95": rb_ci.get("ci95"),
+                                "direction": "positive means measure A tends larger than measure B"}
+    else:
+        out["rank_biserial"] = _not_computable("all within-pair differences are zero")
+    if normal:
+        out["primary_test"] = "paired t-test (within-pair differences approximately normal)"
+        out["effect_size_primary"] = out.get("effect_size_dz")
+        out["estimand"] = "mean within-pair difference"
+    else:
+        out["primary_test"] = "Wilcoxon signed-rank (within-pair differences not normal or not assessed)"
+        out["effect_size_primary"] = out.get("rank_biserial")
+        out["estimand"] = "signed-rank of within-pair differences (median difference when the distribution is symmetric)"
+    out["notes"] = [
+        "pairs are matched by the --pair-col identifier; rows missing either measure are dropped and counted",
+        "zero differences are handled by Wilcoxon zero_method='wilcox'",
+    ]
+    return out
+
+
 def chi_square(table: np.ndarray) -> dict[str, Any]:
     if not HAVE_SCIPY:
         return _not_computable("scipy not installed")
@@ -270,6 +445,8 @@ def chi_square(table: np.ndarray) -> dict[str, Any]:
         "expected_below_5": int((expected < 5).sum()),
         "cramers_v": cramer,
         "cramers_v_note": "V uses the uncorrected chi-square; it has no direct CI in closed form",
+        "primary_test": "Pearson chi-square" + (" (Yates continuity)" if table.shape == (2, 2) else ""),
+        "primary_p": float(p),
     }
     if table.shape == (2, 2):
         try:
@@ -279,6 +456,9 @@ def chi_square(table: np.ndarray) -> dict[str, Any]:
             out["fisher_exact"] = {"status": "failed", "reason": str(exc)}
         if out["expected_below_5"] > 0:
             out["recommendation"] = "expected counts below 5 in a 2x2 table: Fisher exact p is the primary result"
+            if out.get("fisher_exact", {}).get("p") is not None:
+                out["primary_test"] = "Fisher exact (2x2, expected counts < 5)"
+                out["primary_p"] = float(out["fisher_exact"]["p"])
         try:
             def stat(a: np.ndarray, b: np.ndarray) -> float:
                 c = st.chi2_contingency(a, correction=False)[0]
@@ -288,6 +468,12 @@ def chi_square(table: np.ndarray) -> dict[str, Any]:
             out["cramers_v_ci95"] = ci.get("ci95")
         except Exception:
             pass
+    else:
+        if out["expected_below_5"] > 0:
+            out["recommendation"] = (
+                "r x c table with expected counts below 5: the chi-square approximation is unreliable; "
+                "interpret with caution or use an exact test"
+            )
     return out
 
 
@@ -432,6 +618,70 @@ def welch_anova(arrays: dict[str, np.ndarray]) -> dict[str, Any]:
             "ss_effect_weighted": ss_effect}
 
 
+def primary_result(comparison: dict[str, Any] | None, alpha: float | None = None) -> dict[str, Any]:
+    """One canonical record of the PRIMARY test: statistic, df, p, effect size and CI.
+
+    Every downstream output (result.json aliases, inference.csv, report.md, conclusion
+    sentence, QA) must read this object instead of re-guessing which of the parallel
+    tests (Welch / Student / Mann-Whitney / ANOVA / Welch ANOVA / Kruskal) is primary.
+    """
+    comp = comparison or {}
+    alpha = ALPHA if alpha is None else alpha
+    name = str(comp.get("primary_test") or "")
+    out: dict[str, Any] = {"test": name or None, "estimand": comp.get("estimand"),
+                           "alpha": alpha, "source": "stats_core.primary_result"}
+    if comp.get("status") == "not_computable" or not name or name.startswith("not_computable"):
+        out["status"] = "not_computable"
+        out["reason"] = comp.get("reason") or "no primary test was selected"
+        return out
+    stat_name = None
+    statistic = None
+    df = None
+    p_value = None
+    effect = comp.get("effect_size_primary")
+    if comp.get("design") == "paired":
+        if "paired t" in name.lower():
+            node = comp.get("paired_t") or {}
+            stat_name, statistic, df, p_value = "t", node.get("t"), node.get("df"), node.get("p")
+        else:
+            node = comp.get("wilcoxon") or {}
+            stat_name, statistic, df, p_value = "W", node.get("statistic"), None, node.get("p")
+    elif name.startswith("Mann-Whitney"):
+        node = comp.get("mann_whitney") or {}
+        stat_name, statistic, p_value = "U", node.get("U"), node.get("p")
+        effect = effect or comp.get("rank_biserial")
+    elif name.startswith("Student t"):
+        node = comp.get("ttest_student") or {}
+        stat_name, statistic, df, p_value = "t", node.get("t"), node.get("df"), node.get("p")
+    elif name.startswith("Welch t"):
+        node = comp.get("ttest_welch") or {}
+        stat_name, statistic, df, p_value = "t", node.get("t"), node.get("df"), node.get("p")
+    elif name.startswith("Kruskal-Wallis"):
+        node = comp.get("kruskal_wallis") or {}
+        stat_name, statistic, df, p_value = "H", node.get("H"), node.get("df"), node.get("p")
+    elif name.startswith("Welch ANOVA"):
+        node = comp.get("welch_anova") or {}
+        stat_name, statistic, df, p_value = "F", node.get("F"), [node.get("df1"), node.get("df2")], node.get("p")
+    elif name.startswith("one-way ANOVA") or "ANOVA" in name:
+        node = comp.get("anova") or {}
+        stat_name, statistic, df, p_value = "F", node.get("F"), [node.get("df1"), node.get("df2")], node.get("p")
+    out.update({"statistic_name": stat_name, "statistic": statistic, "df": df,
+                "p_raw": p_value, "p_adjusted": None,
+                "effect_size": effect,
+                "selection_reason": comp.get("selection_reason") or name})
+    if isinstance(effect, dict) and isinstance(effect.get("ci95"), list):
+        out["ci95"] = effect.get("ci95")
+    if comp.get("mean_difference"):
+        out["mean_difference"] = comp.get("mean_difference")
+    if comp.get("normality"):
+        out["assumption_summary"] = {
+            "normality_alpha": comp.get("normality", {}).get("alpha"),
+            "all_groups_normal": comp.get("normality", {}).get("all_groups_normal_at_alpha"),
+            "variance_equal": (comp.get("variance") or {}).get("equal_variance_at_alpha"),
+        }
+    return out
+
+
 def compare_groups(arrays: dict[str, np.ndarray], labels: list[str], seed: int = 20260101) -> dict[str, Any]:
     """Full group-comparison evidence: assumptions, parametric and robust tests, effect sizes."""
     arrays = {label: _clean(arrays[label]) for label in labels if label in arrays}
@@ -442,6 +692,15 @@ def compare_groups(arrays: dict[str, np.ndarray], labels: list[str], seed: int =
     if not HAVE_SCIPY:
         return {**out, "status": "not_computable", "reason": "scipy not installed; "
                 "descriptive statistics are still available in descriptive.*"}
+    zero_groups = [label for label in arrays
+                   if arrays[label].size >= 2 and float(np.var(arrays[label], ddof=1)) == 0.0]
+    out["zero_variance"] = {"groups": zero_groups,
+                            "all_groups_constant": bool(zero_groups) and len(zero_groups) == k}
+    if out["zero_variance"]["all_groups_constant"]:
+        out.update({"status": "not_computable",
+                    "reason": "zero_variance: every group is constant; no test is defined",
+                    "primary_test": "not_computable (zero variance in all groups)"})
+        return out
     out["normality"] = normality(arrays)
     out["variance"] = variance_homogeneity(arrays)
     normal = bool(out["normality"].get("all_groups_normal_at_alpha"))
@@ -480,6 +739,14 @@ def compare_groups(arrays: dict[str, np.ndarray], labels: list[str], seed: int =
             out["primary_test"] = "Mann-Whitney U (normality rejected and small samples)"
         else:
             out["primary_test"] = "Welch t-test (normality rejected but n>=30 per group; CLT approximation, verify with Mann-Whitney)"
+        if "Mann-Whitney" in out["primary_test"]:
+            out["estimand"] = ("difference in rank distribution (stochastic dominance); "
+                               "a median difference is interpretable only when the two shapes are similar")
+            out["effect_size_primary"] = out.get("rank_biserial")
+        else:
+            out["estimand"] = "difference in means"
+            out["effect_size_primary"] = out.get("effect_size")
+        out["primary_result"] = primary_result(out)
         return out
 
     groups = list(arrays.values())
@@ -525,6 +792,17 @@ def compare_groups(arrays: dict[str, np.ndarray], labels: list[str], seed: int =
     out["eta_squared_ci95"] = eta_ci.get("ci95")
     out["eta_squared_ci_method"] = eta_ci.get("method")
     out["eta_squared_ci_status"] = eta_ci.get("status", "ok")
+    if "Kruskal-Wallis" in out["primary_test"]:
+        out["estimand"] = "difference in rank distributions across groups"
+        eps_ci = epsilon_squared_ci(list(arrays.values()), seed=seed)
+        out["epsilon_squared_ci95"] = eps_ci.get("ci95")
+        out["effect_size_primary"] = {"name": "epsilon squared", "value": epsilon2,
+                                      "ci95": eps_ci.get("ci95")}
+    else:
+        out["estimand"] = "share of variance explained by group (mean differences)"
+        out["effect_size_primary"] = {"name": "eta squared", "value": eta2,
+                                      "ci95": out.get("eta_squared_ci95")}
+    out["primary_result"] = primary_result(out)
     return out
 
 

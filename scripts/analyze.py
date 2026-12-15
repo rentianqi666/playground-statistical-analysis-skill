@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+import sqlite3
 import sys
 from typing import Any
 
@@ -46,9 +48,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                              "and record it as an analyst-constructed grouping in the limitations")
     parser.add_argument("--out", default="/app/output", help="output directory")
     parser.add_argument("--seed", type=int, default=20260101, help="random seed for bootstrap CIs and jitter")
-    parser.add_argument("--alpha", type=float, default=0.05)
+    parser.add_argument("--alpha", type=float, default=0.05,
+                        help="significance level used for normality/variance checks and conclusions")
     parser.add_argument("--contract-fields", default=None,
                         help="comma-separated extra required fields for result.json")
+    parser.add_argument("--missing-codes", default=None,
+                        help="comma-separated extra missing/sentinel tokens (in addition to those in case.json)")
     parser.add_argument("--max-figures", type=int, default=6)
     parser.add_argument("--no-figures", action="store_true")
     return parser.parse_args(argv)
@@ -61,10 +66,29 @@ def main(argv: list[str]) -> int:
     except Exception:  # noqa: BLE001
         pass
     args = parse_args(argv)
+    if not (0 < args.alpha < 1):
+        args.alpha = 0.05
+    stats_core.ALPHA = args.alpha  # tests and decisions read this module constant at call time
     log = util.RunLog()
     out_dir = os.path.abspath(args.out)
     util.ensure_dir(out_dir)
     started = util.utc_now_iso()
+
+    # Harness input discovery: fall back to /input defaults when the caller passes no paths.
+    input_discovery: dict[str, Any] = {"case_json": None, "task_md": None, "attempts": [
+        "/input/case.json", "case.json", "/input/task.md", "task.md", "/app/work/task.md"]}
+    if not args.case_json:
+        for candidate in ("/input/case.json", "case.json"):
+            if os.path.isfile(candidate):
+                args.case_json = candidate
+                input_discovery["case_json"] = os.path.abspath(candidate)
+                break
+    if not args.task_md:
+        for candidate in ("/input/task.md", "task.md", "/app/work/task.md"):
+            if os.path.isfile(candidate):
+                args.task_md = candidate
+                input_discovery["task_md"] = os.path.abspath(candidate)
+                break
 
     case = io_data.parse_case_json(args.case_json)
     task_text = util.read_text(args.task_md) if (args.task_md and os.path.isfile(args.task_md)) else None
@@ -73,10 +97,20 @@ def main(argv: list[str]) -> int:
     required_fields = list(dict.fromkeys(
         list(case.get("contract_fields") or []) + contract["required_fields"] + extra_fields
     ))
+    missing_codes: Any = case.get("missing_codes")
+    cli_missing_codes = [t.strip() for t in (args.missing_codes or "").split(",") if t.strip()]
+    if cli_missing_codes:
+        if isinstance(missing_codes, dict):
+            missing_codes = {**missing_codes, "__all__": cli_missing_codes}
+        elif missing_codes:
+            missing_codes = list(dict.fromkeys(list(missing_codes) + cli_missing_codes))
+        else:
+            missing_codes = cli_missing_codes
 
-    log.info(f"case.json found={case['found']} case_id={case['case_id']}")
+    log.info(f"case.json found={case['found']} path={args.case_json} case_id={case['case_id']}")
+    log.info(f"task.md found={bool(task_text)} path={args.task_md}")
     log.info(f"output dir: {out_dir}")
-    log.info(f"seed={args.seed} alpha={args.alpha}")
+    log.info(f"seed={args.seed} alpha={args.alpha} missing_codes={missing_codes}")
 
     # ---------- data discovery ----------
     search_roots = []
@@ -107,22 +141,28 @@ def main(argv: list[str]) -> int:
 
     # ---------- load ----------
     try:
-        frame_raw, load_meta = io_data.load_table(data_path, sql=args.sql)
+        frame_raw, load_meta = io_data.load_table(data_path, sql=args.sql, task_text=task_text)
         log.info(f"loaded {load_meta.get('rows')} rows from {data_path} via {load_meta.get('loader')}")
     except Exception as exc:  # noqa: BLE001
         log.warn(f"load failed: {exc}")
+        if data_path.lower().endswith((".db", ".sqlite", ".sqlite3")):
+            return _write_sqlite_partial(out_dir, args, case, contract, data_path, args.sql,
+                                         str(exc), log)
         return _write_failure(out_dir, args, case, contract, [str(exc)],
                               f"数据加载失败（load failed）: {exc}", log)
 
     if load_meta.get("loader") == "sqlite":
         log.info(f"sqlite tables: {[t.get('table') for t in load_meta.get('tables', [])]}")
+        log.info(f"sqlite table selection: {load_meta.get('table_selection')} "
+                 f"candidates={load_meta.get('table_candidates')}")
         for query in load_meta.get("queries", []):
             log.info(f"sql executed: {query.get('sql')}")
 
     # ---------- clean ----------
     frame = frame_raw.copy()
-    frame, na_meta = clean.normalize_na(frame)
+    frame, na_meta = clean.normalize_na(frame, extra_tokens=missing_codes)
     frame, coercion_meta = clean.coerce_columns(frame)
+    frame_pre_dedupe = frame.copy()  # kept for the "duplicates kept" sensitivity table
     frame, dedupe_meta = clean.remove_duplicates(frame)
     missing_meta = clean.missing_report(frame)
 
@@ -144,8 +184,39 @@ def main(argv: list[str]) -> int:
             continue
         if levels <= MAX_GROUP_LEVELS:
             categorical_columns.append(str(column))
+    id_name_re = re.compile(
+        r"(^id$|_id$|^id_|subject|sample|record|patient|participant|编号|序号|index$)", re.I)
+    id_like_numeric = [
+        str(column) for column in numeric_columns
+        if id_name_re.search(str(column))
+        and frame[column].dropna().astype(str).nunique() / max(len(frame), 1) > 0.9
+    ]
+    if id_like_numeric:
+        id_like.extend(id_like_numeric)
     if id_like:
         log.info(f"id-like columns excluded from grouping: {id_like}")
+
+    # numeric columns whose NAME says they are categorical (e.g. Wine class = 0/1/2)
+    group_like_numeric: list[str] = []
+    semantic_group_re = re.compile(
+        r"(group|class|category|cat|species|label|type|code|sex|arm|cohort|treatment|condition)",
+        re.I,
+    )
+    for column in numeric_columns:
+        if column in id_like:
+            continue
+        if not semantic_group_re.search(str(column)):
+            continue
+        non_null = frame[column].dropna()
+        levels = non_null.astype(str).nunique() if len(non_null) else 0
+        if 2 <= levels <= MAX_GROUP_LEVELS:
+            group_like_numeric.append(str(column))
+    if group_like_numeric:
+        log.info(f"numeric columns treated as categorical grouping candidates by name: {group_like_numeric}")
+
+    duplicate_ids = clean.duplicate_id_report(frame, id_like)
+    if duplicate_ids:
+        log.info(f"duplicate identifiers: {duplicate_ids}")
 
     # outlier flags on every numeric column (kept, not removed)
     frame, outlier_meta = clean.flag_outliers(frame, numeric_columns)
@@ -176,10 +247,11 @@ def main(argv: list[str]) -> int:
     # ---------- analysis plan ----------
     group_columns = [args.group] if args.group and args.group in frame.columns else []
     if not group_columns:
-        group_columns = [c for c in categorical_columns]
+        group_columns = [c for c in categorical_columns] + [c for c in group_like_numeric]
     outcome_columns = [args.target] if args.target and args.target in frame.columns else []
     if not outcome_columns:
-        outcome_columns = [c for c in numeric_columns]
+        outcome_columns = [c for c in numeric_columns if c not in id_like]
+    group_columns = [c for c in group_columns if c not in outcome_columns and c in frame.columns]
 
     limitations: list[str] = []
     human_confirmation: list[str] = []
@@ -200,6 +272,40 @@ def main(argv: list[str]) -> int:
     if auto_split_note:
         change_log.append(auto_split_note)
 
+    # ---------- paired design (explicit, never silent) ----------
+    paired_mode = bool(args.paired)
+    paired_result: dict[str, Any] | None = None
+    paired_error: str | None = None
+    if paired_mode:
+        if not (args.pair_col and args.target and args.paired_with):
+            paired_error = "--paired 需要同时给出 --pair-col、--target 与 --paired-with"
+        else:
+            missing_cols = [c for c in (args.pair_col, args.target, args.paired_with) if c not in frame.columns]
+            if missing_cols:
+                paired_error = f"配对分析需要的列不存在：{missing_cols}"
+            else:
+                pair_frame = frame[[args.pair_col, args.target, args.paired_with]].dropna()
+                repeated = int(pair_frame[args.pair_col].astype(str).duplicated().sum())
+                if repeated:
+                    limitations.append(
+                        f"配对键 `{args.pair_col}` 有 {repeated} 行重复；已保留每个键的首行，其余丢弃"
+                    )
+                    human_confirmation.append(f"确认重复的配对键（{args.pair_col}）应如何处理")
+                    pair_frame = pair_frame.drop_duplicates(subset=[args.pair_col], keep="first")
+                paired_result = stats_core.paired_test(
+                    pair_frame[args.target], pair_frame[args.paired_with],
+                    seed=args.seed, alpha=args.alpha)
+                paired_result["outcome"] = args.target
+                paired_result["paired_with"] = args.paired_with
+                paired_result["pair_col"] = args.pair_col
+                paired_result["n_analyzed"] = int(len(pair_frame))
+                if paired_result.get("status") == "not_computable":
+                    paired_error = paired_result.get("reason")
+        if paired_error:
+            limitations.append(f"配对分析未执行：{paired_error}")
+            paired_mode = False
+            paired_result = None
+
     units = {str(c): io_data.detect_unit(str(c)) for c in frame.columns}
     missing_units = [c for c in outcome_columns if not units.get(c)]
     if missing_units:
@@ -214,7 +320,7 @@ def main(argv: list[str]) -> int:
     correlations: list[dict[str, Any]] = []
     categorical_associations: list[dict[str, Any]] = []
 
-    for outcome in outcome_columns:
+    for outcome in ([] if paired_mode else outcome_columns):
         for group in group_columns:
             columns = [outcome, group]
             subset = frame[columns].dropna()
@@ -296,18 +402,54 @@ def main(argv: list[str]) -> int:
                 cursor += 1
 
     if not comparisons:
-        limitations.append("没有任何一组“数值结局 × 分组变量”能完成组间比较（样本量不足或变量类型不匹配）；"
-                           "已改为描述统计 + 相关分析交付。")
+        if not paired_mode:
+            limitations.append("没有任何一组“数值结局 × 分组变量”能完成组间比较（样本量不足或变量类型不匹配）；"
+                               "已改为描述统计 + 相关分析交付。")
+
+    # global multiplicity: one family = every primary comparison + correlation + association
+    global_entries: list[tuple[str, dict[str, Any], float]] = []
+    for comp in comparisons:
+        canonical = stats_core.primary_result(comp, alpha=args.alpha)
+        if canonical.get("p_raw") is not None:
+            global_entries.append(("comparison", comp, float(canonical["p_raw"])))
+    if paired_result is not None:
+        canonical = stats_core.primary_result(paired_result, alpha=args.alpha)
+        if canonical.get("p_raw") is not None:
+            global_entries.append(("paired", paired_result, float(canonical["p_raw"])))
+    for item in correlations:
+        value = item["result"].get("pearson_p")
+        if value is not None:
+            global_entries.append(("correlation", item, float(value)))
+    for item in categorical_associations:
+        value = item["result"].get("primary_p")
+        if value is None:
+            value = item["result"].get("p")
+        if value is not None:
+            global_entries.append(("association", item, float(value)))
+    if global_entries:
+        adjusted = stats_core.holm([entry[2] for entry in global_entries])
+        for (_, reference, _), adjusted_p in zip(global_entries, adjusted):
+            reference["p_global_holm"] = adjusted_p
+    global_holm_summary = {
+        "method": "Holm-Bonferroni across every primary comparison, correlation and categorical association in one case",
+        "family_size": len(global_entries),
+        "rule": "per-family Holm values are kept; p_global_holm is the cross-family correction for this case",
+    }
 
     # ---------- primary result ----------
     primary = None
-    if args.target and args.group:
+    if paired_mode and paired_result is not None:
+        primary = paired_result
+    if primary is None and args.target and args.group:
         for comparison in comparisons:
             if comparison["outcome"] == args.target and comparison["group"] == args.group:
                 primary = comparison
                 break
     if primary is None and comparisons:
         primary = sorted(comparisons, key=lambda c: (c.get("n_analyzed") or 0), reverse=True)[0]
+    primary_canonical = stats_core.primary_result(primary, alpha=args.alpha)
+    if primary is not None and primary.get("p_global_holm") is not None:
+        primary_canonical["p_adjusted"] = primary.get("p_global_holm")
     descriptive = {
         "numeric": {c: stats_core.describe_numeric(frame[c], units.get(c)) for c in numeric_columns},
         "categorical": {c: stats_core.describe_categorical(frame[c]) for c in categorical_columns},
@@ -348,10 +490,13 @@ def main(argv: list[str]) -> int:
 
     uncertainty.update({
         "units_ambiguous": missing_units,
-        "multiple_tests_family": "Holm-Bonferroni across the correlations/associations in this case",
+        "multiple_tests_family": "Holm-Bonferroni per family (post-hoc, correlations, associations) and one global "
+                                 "family across every primary comparison in this case (p_global_holm)",
         "bootstrap": {"n_boot": stats_core.N_BOOT, "seed": args.seed, "method": "percentile"},
         "alpha": args.alpha,
-        "design_note": "组间比较按独立样本设计处理；若同一受试者重复测量，应改用配对/混合模型（见 limitations）",
+        "design_note": ("配对设计（由 --paired + --pair-col 明确指定；按配对键对齐）" if paired_mode else
+                        "组间比较按独立样本设计处理；若同一受试者重复测量，应改用 --paired/--pair-col（见 limitations）"),
+        "zero_variance_groups": ((primary or {}).get("zero_variance") or {}).get("groups") or [],
     })
 
     result: dict[str, Any] = {
@@ -359,11 +504,14 @@ def main(argv: list[str]) -> int:
         "status": status,
         "generated_at_utc": started,
         "analysis": {
-            "design": "independent group comparison" if comparisons else "descriptive + correlation",
-            "primary_test": (primary or {}).get("primary_test"),
+            "design": ("paired comparison" if paired_mode else
+                       ("independent group comparison" if comparisons else "descriptive + correlation")),
+            "primary_test": primary_canonical.get("test"),
             "alpha": args.alpha,
-            "multiple_comparison": "Holm (per family)",
-            "selection_rule": "explicit --target/--group first, otherwise the comparison with the largest complete-case n",
+            "multiple_comparison": "Holm per family plus one global family per case (p_global_holm)",
+            "selection_rule": "paired (explicit --paired) first; else explicit --target/--group; "
+                              "else the comparison with the largest complete-case n",
+            "paired": paired_mode,
         },
         "data": {
             "source": {
@@ -375,51 +523,68 @@ def main(argv: list[str]) -> int:
                 "sheet": load_meta.get("sheet"),
                 "tables": load_meta.get("tables"),
                 "queries": load_meta.get("queries"),
+                "table_selection": load_meta.get("table_selection"),
+                "table_candidates": load_meta.get("table_candidates"),
             },
             "dictionary": {"text": case["dictionary_text"][:200], "count": len(case["dictionary_text"])},
             "units": units,
             "variable_types": {
                 "numeric": numeric_columns,
                 "categorical": categorical_columns,
+                "group_like_numeric": group_like_numeric,
                 "id_like_excluded": id_like,
             },
         },
         "cleaning": {
-            "na_tokens": na_meta,
+            "na_tokens": {**na_meta, "extra_missing_codes_from_dictionary_or_cli": missing_codes},
             "coercion": coercion_meta,
-            "duplicates": dedupe_meta,
+            "duplicates": {
+                **dedupe_meta,
+                "duplicate_ids": duplicate_ids,
+                "sensitivity_kept_duplicates": _duplicate_sensitivity(frame_pre_dedupe, frame, primary),
+            },
             "missing": missing_meta,
             "dropped_rows": analysis_frame_meta,
             "outliers": outlier_meta,
             "rules_applied": change_log,
-            "sensitivity_outliers": clean.sensitivity_table(frame, primary["outcome"], primary["group"])
-            if primary else {"status": "unavailable"},
+            "sensitivity_outliers": (
+                clean.sensitivity_table(frame, primary["outcome"], primary["group"])
+                if primary and not paired_mode and primary.get("outcome") and primary.get("group")
+                else {"status": "not_applicable" if paired_mode else "unavailable"}
+            ),
         },
         "descriptive": descriptive,
-        "assumptions": (primary or {}).get("normality") and {
-            "normality": primary.get("normality"),
-            "variance": primary.get("variance"),
-        } or {},
+        "assumptions": ({
+            "normality": (primary or {}).get("normality"),
+            "variance": (primary or {}).get("variance"),
+            "zero_variance": (primary or {}).get("zero_variance"),
+        } if primary else {}),
+        "primary_result": primary_canonical,
         "inference": {
             "primary": primary,
+            "primary_result": primary_canonical,
             "others": [{"outcome": c["outcome"], "group": c["group"], "result": c} for c in comparisons if c is not primary],
             "correlations": correlations,
             "categorical_associations": categorical_associations,
+            "paired": paired_result,
+            "global_holm": global_holm_summary,
         },
         "effect_sizes": {
-            "primary": (primary or {}).get("effect_size"),
+            "primary": primary_canonical.get("effect_size"),
+            "primary_name": (primary_canonical.get("effect_size") or {}).get("name"),
             "rank_biserial": (primary or {}).get("rank_biserial"),
             "group_eta_squared": (primary or {}).get("eta_squared"),
             "group_eta_squared_ci95": (primary or {}).get("eta_squared_ci95"),
             "omega_squared": (primary or {}).get("omega_squared"),
             "epsilon_squared": (primary or {}).get("epsilon_squared"),
-            "definition": "Hedges' g for two-group mean differences; eta^2/omega^2 for k>2; rank-biserial for the rank test; "
-                          "direction is group1 - group2 and is stated per entry.",
+            "epsilon_squared_ci95": (primary or {}).get("epsilon_squared_ci95"),
+            "definition": "primary = the effect size bound to the primary test (Hedges' g for t-tests, "
+                          "rank-biserial for Mann-Whitney/Wilcoxon, eta^2 for ANOVA/Welch ANOVA, "
+                          "epsilon^2 for Kruskal-Wallis, Cohen's d_z for paired t); direction is stated per entry.",
         },
         "confidence_intervals": {
             "level": 0.95,
-            "primary_effect_ci": (((primary or {}).get("effect_size") or {}).get("ci95")
-                                  or (primary or {}).get("eta_squared_ci95")),
+            "primary_effect_ci": primary_canonical.get("ci95"),
             "primary_mean_difference_ci": ((primary or {}).get("mean_difference") or {}).get("ci95"),
             "interpretation": "区间表示参数估计的不确定性，不是个体取值范围，也不覆盖 95% 的个体。",
         },
@@ -432,6 +597,9 @@ def main(argv: list[str]) -> int:
             "data_file": data_path,
             "data_sha256": util.sha256_file(data_path),
             "task_contract_excerpt": contract.get("contract_excerpt"),
+            "contract_sources": contract.get("contract_sources"),
+            "input_discovery": input_discovery,
+            "missing_codes_used": missing_codes,
             "dictionary_entries": case["dictionary_text"][:20],
             "discovery_notes": discovery_notes,
         },
@@ -451,7 +619,8 @@ def main(argv: list[str]) -> int:
     }
 
     # aliases commonly consumed by contracts
-    aliases = _aliases(result, primary)
+    aliases = _aliases(result, primary, primary_canonical, args.alpha,
+                       allow_correlation_fallback=not args.paired)
     result.update(aliases)
 
     # ---------- figures ----------
@@ -459,7 +628,7 @@ def main(argv: list[str]) -> int:
     if not args.no_figures and figures.matplotlib_available():
         rendered: list[dict[str, Any]] = []
         try:
-            if primary:
+            if primary and not paired_mode and primary.get("group"):
                 box = figures.group_boxplot(frame, primary["outcome"], primary["group"],
                                             units.get(primary["outcome"]), out_dir)
                 if box:
@@ -467,6 +636,18 @@ def main(argv: list[str]) -> int:
                 qq = figures.qq_plot(frame, primary["outcome"], primary["group"], out_dir)
                 if qq:
                     rendered.append(qq)
+            if paired_mode and primary is not None:
+                scatter = figures.scatter_pair(frame, primary["outcome"], primary.get("paired_with"),
+                                               units.get(primary["outcome"]), out_dir,
+                                               pair_col=primary.get("pair_col"))
+                if scatter:
+                    rendered.append(scatter)
+            elif correlations:
+                top = max(correlations,
+                          key=lambda item: abs(item["result"].get("pearson_r") or 0.0))
+                scatter = figures.scatter_pair(frame, top["x"], top["y"], units.get(top["x"]), out_dir)
+                if scatter:
+                    rendered.append(scatter)
             if numeric_columns:
                 hist_target = primary["outcome"] if primary else numeric_columns[0]
                 hist = figures.histogram(frame, hist_target, units.get(hist_target), out_dir)
@@ -496,7 +677,28 @@ def main(argv: list[str]) -> int:
         result["status"] = status
 
     # ---------- QA ----------
-    result["qa"] = _qa_checks(result, primary, frame_raw, frame)
+    result["qa"] = _qa_checks(result, primary, primary_canonical, frame_raw, frame, args.alpha)
+    audit_report = {
+        "inputs": {
+            "case_json": args.case_json,
+            "task_md": args.task_md,
+            "data_file": data_path,
+            "data_sha256": util.sha256_file(data_path),
+        },
+        "contract": result["contract"],
+        "primary_result": primary_canonical,
+        "qa": result["qa"],
+        "status": result["status"],
+        "limitations": limitations,
+        "reproduce": {
+            "command": f"python scripts/analyze.py --input {data_path} "
+                       f"--group {args.group or ''} --target {args.target or ''} "
+                       f"--out <new dir> --seed {args.seed} --alpha {args.alpha}",
+            "seed": args.seed,
+            "alpha": args.alpha,
+        },
+    }
+    util.write_json(os.path.join(out_dir, "audit_report.json"), audit_report)
 
     # ---------- write ----------
     util.write_json(os.path.join(out_dir, "run_meta.json"), result["run_manifest"])
@@ -513,6 +715,7 @@ def main(argv: list[str]) -> int:
         "report": "report.md",
         "figures": figure_index,
         "logs": "logs/run.log",
+        "audit_report": "audit_report.json",
     }
     written = result_mod.write_all(out_dir, result, figure_index, log.text())
     util.write_json(os.path.join(out_dir, "run_meta.json"), result["run_manifest"])
@@ -534,23 +737,18 @@ def main(argv: list[str]) -> int:
 
 
 def _has_p(comparison: dict[str, Any]) -> bool:
-    for path in (
-        ("ttest_welch", "p"), ("ttest_student", "p"), ("mann_whitney", "p"),
-        ("anova", "p"), ("kruskal_wallis", "p"), ("welch_anova", "p"),
-    ):
-        node: Any = comparison
-        for key in path:
-            node = (node or {}).get(key) if isinstance(node, dict) else None
-        if isinstance(node, float):
-            return True
-    return False
+    return stats_core.primary_result(comparison).get("p_raw") is not None
 
 
-def _aliases(result: dict[str, Any], primary: dict[str, Any] | None) -> dict[str, Any]:
+def _aliases(result: dict[str, Any], primary: dict[str, Any] | None,
+             canonical: dict[str, Any], alpha: float = 0.05,
+             allow_correlation_fallback: bool = True) -> dict[str, Any]:
+    """Top-level aliases come from the canonical primary_result object, never from `or` chains."""
     descriptive = result["descriptive"]["numeric"]
     first = next(iter(descriptive.values()), {}) if descriptive else {}
+    n_value = first_none((primary or {}).get("n_analyzed"), (primary or {}).get("n_pairs"))
     aliases: dict[str, Any] = {
-        "n": (primary or {}).get("n_analyzed") or first.get("n"),
+        "n": n_value if n_value is not None else first.get("n"),
         "mean": first.get("mean"),
         "sd": first.get("sd"),
         "median": first.get("median"),
@@ -562,80 +760,134 @@ def _aliases(result: dict[str, Any], primary: dict[str, Any] | None) -> dict[str
         "test": None,
         "conclusion": None,
     }
-    if primary:
-        ttest = primary.get("ttest_welch") or primary.get("ttest_student") or {}
-        p_value = ttest.get("p") or (primary.get("anova") or {}).get("p") or \
-            (primary.get("kruskal_wallis") or {}).get("p") or (primary.get("welch_anova") or {}).get("p")
-        effect = primary.get("effect_size") or {}
-        if effect.get("value") is None and primary.get("eta_squared") is not None:
-            effect = {"name": "eta squared (share of variance explained by group)",
-                      "value": primary.get("eta_squared"),
-                      "ci95": primary.get("eta_squared_ci95") or [None, None]}
-        ci = effect.get("ci95") or [None, None]
+    if canonical and canonical.get("p_raw") is not None:
+        effect = canonical.get("effect_size") or {}
+        ci = canonical.get("ci95") or [None, None]
         aliases.update({
-            "p_value": p_value,
+            "p_value": canonical.get("p_raw"),  # 0.0 is a valid p value and is preserved
             "effect_size": effect.get("value"),
             "effect_size_name": effect.get("name"),
-            "ci_lower": ci[0],
-            "ci_upper": ci[1],
-            "test": primary.get("primary_test"),
-            "conclusion": _one_sentence(primary, p_value),
+            "ci_lower": ci[0] if len(ci) == 2 else None,
+            "ci_upper": ci[1] if len(ci) == 2 else None,
+            "test": canonical.get("test"),
+            "conclusion": _one_sentence(primary, canonical, alpha),
         })
-    if aliases["p_value"] is None and result["inference"].get("correlations"):
+    elif allow_correlation_fallback and result["inference"].get("correlations"):
         best = result["inference"]["correlations"][0]["result"]
-        aliases["test"] = "Pearson correlation"
-        aliases["p_value"] = best.get("pearson_p")
-        aliases["effect_size"] = best.get("pearson_r")
-        aliases["effect_size_name"] = "Pearson r"
+        aliases.update({
+            "test": "Pearson correlation",
+            "p_value": best.get("pearson_p"),
+            "effect_size": best.get("pearson_r"),
+            "effect_size_name": "Pearson r",
+        })
         ci = best.get("pearson_ci95") or [None, None]
         aliases["ci_lower"], aliases["ci_upper"] = ci[0], ci[1]
     return aliases
 
 
-def _one_sentence(primary: dict[str, Any], p_value: Any) -> str:
-    effect = primary.get("effect_size") or {}
-    direction = effect.get("direction") or ""
-    value = effect.get("value")
-    ci = effect.get("ci95") or [None, None]
-    if value is None and primary.get("eta_squared") is not None:
-        eta = primary.get("eta_squared")
-        eta_ci = primary.get("eta_squared_ci95") or [None, None]
-        significant = p_value is not None and float(p_value) < 0.05
-        head = "组间差异在 α=0.05 下具有统计学意义" if significant else "组间差异在 α=0.05 下未达到统计学显著"
-        posthoc = (primary.get("posthoc") or {})
-        sig_pairs = _significant_pairs(posthoc)
-        extra = (f"；事后两两比较中经校正仍显著的对：{sig_pairs}" if sig_pairs
-                 else "；事后两两比较未见校正后仍显著的对（见 posthoc）")
-        return (f"{head}：F 检验 p = {util.round_sig(p_value)}，η² = {util.round_sig(eta)}，"
-                f"95% CI [{util.round_sig(eta_ci[0])}, {util.round_sig(eta_ci[1])}]"
-                f"（组别可解释的方差比例）{extra}。统计显著不等于实际重要，需结合效应量区间与学科阈值判断。")
-    if p_value is None or value is None:
+def first_none(*values: Any) -> Any:
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def _one_sentence(primary: dict[str, Any] | None, canonical: dict[str, Any],
+                  alpha: float = 0.05) -> str:
+    primary = primary or {}
+    if canonical.get("status") == "not_computable" or canonical.get("p_raw") is None:
         return "无法给出推断结论（见 limitations）。"
-    significant = float(p_value) < 0.05
-    head = "组间差异在 α=0.05 下具有统计学意义" if significant else "组间差异在 α=0.05 下未达到统计学显著"
-    return (f"{head}：{effect.get('name')} = {util.round_sig(value)}，95% CI "
-            f"[{util.round_sig(ci[0])}, {util.round_sig(ci[1])}]（{direction}）。"
-            "统计显著不等于实际重要，需结合效应量区间与学科阈值判断。")
+    p_value = canonical.get("p_raw")
+    effect = canonical.get("effect_size") or {}
+    value = effect.get("value")
+    ci = canonical.get("ci95") or effect.get("ci95") or [None, None]
+    name = str(canonical.get("test") or "")
+    significant = float(p_value) < alpha
+    head = ("在 α=%.2g 下具有统计学意义" % alpha) if significant else ("在 α=%.2g 下未达到统计学显著" % alpha)
+    effect_name = effect.get("name") or "效应量"
+    if value is not None:
+        effect_text = (f"{effect_name} = {util.round_sig(value)}，95% CI "
+                       f"[{util.round_sig(ci[0])}, {util.round_sig(ci[1])}]")
+    else:
+        effect_text = f"{effect_name} 不可计算"
+    stat_text = ""
+    if canonical.get("statistic") is not None:
+        stat_name = canonical.get("statistic_name") or "统计量"
+        stat_text = (f"{stat_name} = {util.round_sig(canonical.get('statistic'))}，"
+                     f"p = {util.round_sig(p_value)}，")
+    tail = "统计显著不等于实际重要，需结合效应量区间与学科阈值判断。"
+    if name.startswith("Mann-Whitney"):
+        return (f"{head}：{stat_text}{effect_text}（{effect.get('direction') or '秩分布差异'}；"
+                "Mann-Whitney 检验的是分布/秩差异，只有在分布形状相近时才可谨慎解释为中位数差异）。" + tail)
+    if name.startswith("Kruskal-Wallis"):
+        sig_pairs = _significant_pairs(primary.get("posthoc") or {}, alpha)
+        extra = (f"；事后两两比较（Holm）仍显著的对：{sig_pairs}" if sig_pairs
+                 else "；事后两两比较未见校正后仍显著的对（见 posthoc）")
+        return (f"{head}：{stat_text}{effect_text}（Kruskal-Wallis 检验的是多组秩分布差异）{extra}。" + tail)
+    if name.startswith(("Wilcoxon", "paired t")):
+        return (f"{head}：配对分析 {stat_text}{effect_text}"
+                f"（{effect.get('direction') or '配对差方向见 effect_size'}）。" + tail)
+    if "ANOVA" in name:
+        sig_pairs = _significant_pairs(primary.get("posthoc") or {}, alpha)
+        extra = (f"；事后两两比较中校正后仍显著的对：{sig_pairs}" if sig_pairs
+                 else "；事后两两比较未见校正后仍显著的对（见 posthoc）")
+        return (f"{head}：{stat_text}{effect_text}（组别可解释的方差比例）{extra}。" + tail)
+    return (f"{head}：{stat_text}{effect_text}"
+            f"（{effect.get('direction') or canonical.get('estimand') or ''}）。" + tail)
 
 
-def _significant_pairs(posthoc: dict[str, Any]) -> list[Any]:
+def _significant_pairs(posthoc: dict[str, Any], alpha: float = 0.05) -> list[Any]:
     """Pairs that stay significant after the correction used by this analysis."""
     significant: list[Any] = []
     for pair in ((posthoc.get("tukey") or {}).get("pairs") or []):
-        if isinstance(pair.get("p_tukey"), float) and pair["p_tukey"] < 0.05:
+        if isinstance(pair.get("p_tukey"), float) and pair["p_tukey"] < alpha:
             significant.append(pair.get("pair"))
     for key in ("pairwise_welch_holm", "pairwise_mann_whitney_holm"):
         for pair in ((posthoc.get(key) or {}).get("pairs") or []):
             adjusted = pair.get("p_holm")
-            raw = pair.get("p") or (pair.get("mann_whitney") or {}).get("p")
+            raw = pair.get("p")
+            if raw is None:
+                raw = (pair.get("mann_whitney") or {}).get("p")
             value = adjusted if isinstance(adjusted, float) else raw
-            if isinstance(value, float) and value < 0.05:
+            if isinstance(value, float) and value < alpha:
                 significant.append(pair.get("pair"))
     return significant
 
 
+def _duplicate_sensitivity(before: pd.DataFrame, after: pd.DataFrame,
+                           primary: dict[str, Any] | None) -> dict[str, Any]:
+    """Group means with duplicate rows kept vs removed (shows what the de-duplication decision changes)."""
+    if not primary or primary.get("design") == "paired":
+        return {"status": "not_applicable"}
+    outcome, group = primary.get("outcome"), primary.get("group")
+    if not outcome or not group or outcome not in before.columns or group not in before.columns:
+        return {"status": "unavailable"}
+
+    def summary(frame: pd.DataFrame) -> dict[str, Any]:
+        sub = frame[[outcome, group]].dropna(subset=[outcome, group])
+        values: dict[str, Any] = {}
+        for level, chunk in sub.groupby(group, dropna=True):
+            numeric = pd.to_numeric(chunk[outcome], errors="coerce").dropna()
+            values[str(level)] = {"n": int(numeric.size),
+                                  "mean": float(numeric.mean()) if numeric.size else None}
+        return values
+
+    kept, removed = summary(before), summary(after)
+    changed = any(kept.get(level, {}).get("n") != removed.get(level, {}).get("n")
+                  for level in set(kept) | set(removed))
+    return {"status": "ok",
+            "rule": "analysis uses the table with exact duplicate rows removed (first kept)",
+            "with_duplicates_kept": kept, "with_duplicates_removed": removed,
+            "changed_after_deduplication": changed,
+            "note": "true when the duplicate decision changes n or a group mean"}
+
+
 def _qa_checks(result: dict[str, Any], primary: dict[str, Any] | None,
-               raw: pd.DataFrame, cleaned: pd.DataFrame) -> dict[str, Any]:
+               canonical: dict[str, Any], raw: pd.DataFrame, cleaned: pd.DataFrame,
+               alpha: float = 0.05) -> dict[str, Any]:
+    canonical_p = canonical.get("p_raw")
+    alias_p = result.get("p_value")
+    canonical_effect = (canonical.get("effect_size") or {}).get("value")
     return {
         "raw_rows": int(len(raw)),
         "clean_rows": int(len(cleaned)),
@@ -643,24 +895,100 @@ def _qa_checks(result: dict[str, Any], primary: dict[str, Any] | None,
         "zero_imputation_used": False,
         "missing_values_imputed": False,
         "assumption_checks_present": bool(result["assumptions"].get("normality")),
-        "effect_size_present": bool((result.get("effect_size") is not None)),
+        "zero_variance_recorded": bool((result["assumptions"] or {}).get("zero_variance")),
+        "effect_size_present": bool(result.get("effect_size") is not None),
         "confidence_interval_present": bool(result.get("ci_lower") is not None),
-        "multiple_comparison_correction": "Holm",
+        "primary_result_present": bool(canonical.get("test")),
+        "alias_p_matches_primary_result": (alias_p == canonical_p) if canonical_p is not None else alias_p is None,
+        "alias_effect_matches_primary_result": result.get("effect_size") == canonical_effect,
+        "p_zero_preserved": (canonical_p != 0.0) or (alias_p == 0.0),
+        "alpha_used": alpha,
+        "multiple_comparison_correction": "Holm (per family + one global family per case)",
+        "global_holm_present": (result["inference"].get("global_holm") or {}).get("family_size", 0) > 0,
         "deterministic_design": "seeded bootstrap, stable ordering, Agg figures",
         "primary_conclusion_visible": bool(result.get("conclusion")),
         "checks": [
+            "all top-level aliases are derived from result.primary_result",
             "raw row count equals duplicate removal + kept rows",
             "listwise deletion counts recorded per column",
             "coercion failures recorded with sample values",
             "outlier flags stored, raw values retained",
+            "zero variance is recorded instead of silently testing",
         ],
     }
+
+
+def _write_sqlite_partial(out_dir: str, args: argparse.Namespace, case: dict[str, Any],
+                          contract: dict[str, Any], data_path: str, sql: str | None,
+                          error: str, log: util.RunLog) -> int:
+    """SQLite read/query failure -> honest partial result that still lists the visible tables."""
+    required = list(dict.fromkeys(
+        list(case.get("contract_fields") or []) + list(contract.get("required_fields", [])) +
+        [f.strip() for f in (args.contract_fields or "").split(",") if f.strip()]
+    ))
+    tables: list[dict[str, Any]] = []
+    try:
+        conn = sqlite3.connect(f"file:{data_path}?mode=ro", uri=True)
+        try:
+            cursor = conn.cursor()
+            names = [row[0] for row in cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table','view') "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall()]
+            for name in names:
+                try:
+                    columns = cursor.execute(f'PRAGMA table_info("{name}")').fetchall()
+                    count = cursor.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+                    tables.append({"table": name, "rows": int(count),
+                                   "columns": [{"name": c[1], "type": c[2], "pk": bool(c[5])}
+                                               for c in columns]})
+                except Exception as exc:  # noqa: BLE001
+                    tables.append({"table": name, "error": str(exc)})
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        tables.append({"listing_error": str(exc)})
+    limitations = [
+        f"SQLite 查询/读取失败：{error}；已列出可见表与列，未做任何统计推断，也未伪造数据。",
+        "可用表：" + (", ".join(str(t.get("table", "?")) for t in tables) or "（无）"),
+    ]
+    result: dict[str, Any] = {
+        "case_id": case.get("case_id") or os.path.splitext(os.path.basename(data_path))[0],
+        "status": "partial",
+        "generated_at_utc": util.utc_now_iso(),
+        "reason": f"sqlite query failed: {error}",
+        "data": {"source": {"path": data_path, "sha256": util.sha256_file(data_path),
+                            "loader": "sqlite", "tables": tables,
+                            "queries": [{"sql": sql, "source": "argument"}] if sql else []}},
+        "cleaning": {}, "descriptive": {"numeric": {}, "categorical": {}},
+        "inference": {"primary": None}, "primary_result": stats_core.primary_result(None),
+        "uncertainty": {"reason": "sqlite query failed", "tables_visible": len(tables)},
+        "limitations": limitations,
+        "human_confirmation": ["检查表名/SQL 与数据库字段语义后重跑（见 data.source.tables）"],
+        "sources": {"case_json": args.case_json, "task_md": args.task_md, "data_file": data_path,
+                    "sql": sql},
+        "change_log": ["run stopped at the SQLite query; table listing kept for diagnosis"],
+        "qa": {"status": "not_run"},
+        "contract": {"required_fields": required, "missing": required, "present": []},
+        "run_manifest": {"command": " ".join(sys.argv), "seed": args.seed,
+                         "versions": util.environment_report()},
+    }
+    result.update({"n": None, "mean": None, "sd": None, "median": None, "p_value": None,
+                   "effect_size": None, "ci_lower": None, "ci_upper": None, "test": None,
+                   "conclusion": None})
+    util.write_json(os.path.join(out_dir, "result.json"), result)
+    util.write_text(os.path.join(out_dir, "report.md"),
+                    "# SQLite 查询失败（partial）\n\n" + "\n".join(f"- {item}" for item in limitations))
+    util.write_text(os.path.join(out_dir, "logs", "run.log"), log.text())
+    print(json_dumps({"status": "partial", "reason": str(error), "tables": len(tables),
+                      "out_dir": out_dir}))
+    return 0
 
 
 def _write_failure(out_dir: str, args: argparse.Namespace, case: dict[str, Any],
                    contract: dict[str, Any], notes: list[str], reason: str,
                    log: util.RunLog) -> int:
-    required = list(dict.fromkeys(contract.get("required_fields", []) +
+    required = list(dict.fromkeys(list(case.get("contract_fields") or []) +
+                                  list(contract.get("required_fields", [])) +
                                   [f.strip() for f in (args.contract_fields or "").split(",") if f.strip()]))
     result = {
         "case_id": case.get("case_id"),
@@ -672,6 +1000,7 @@ def _write_failure(out_dir: str, args: argparse.Namespace, case: dict[str, Any],
         "sources": {"case_json": args.case_json, "task_md": args.task_md, "discovery_notes": notes},
         "cleaning": {}, "descriptive": {"numeric": {}, "categorical": {}},
         "inference": {"primary": None}, "uncertainty": {"reason": reason},
+        "primary_result": stats_core.primary_result(None),
         "change_log": ["run aborted: no analysable data"], "qa": {"status": "not_run"},
         "contract": {"required_fields": required, "missing": required, "present": []},
         "run_manifest": {"command": " ".join(sys.argv), "seed": args.seed,

@@ -160,6 +160,35 @@ def correlation_heatmap(frame: pd.DataFrame, columns: list[str], out_dir: str) -
             "code": "scripts/lib/figures.py:correlation_heatmap"}
 
 
+def scatter_pair(frame: pd.DataFrame, x: str, y: str | None, unit: str | None,
+                 out_dir: str, pair_col: str | None = None) -> dict[str, Any] | None:
+    """Scatter of two numeric variables (for paired data: the two paired measures, with pairing lines)."""
+    if not y or x not in frame.columns or y not in frame.columns:
+        return None
+    plt = _setup()
+    columns = [x, y] + ([pair_col] if pair_col and pair_col in frame.columns else [])
+    data = frame[columns].copy()
+    data[x] = pd.to_numeric(data[x], errors="coerce")
+    data[y] = pd.to_numeric(data[y], errors="coerce")
+    data = data.dropna(subset=[x, y])
+    if len(data) < 4:
+        return None
+    fig, ax = plt.subplots(figsize=(5.4, 4.2))
+    ax.scatter(data[x], data[y], s=18, alpha=0.65, edgecolors="none", zorder=3)
+    low = float(min(data[x].min(), data[y].min()))
+    high = float(max(data[x].max(), data[y].max()))
+    ax.plot([low, high], [low, high], color="#c44e52", linewidth=1, linestyle="--", zorder=2)
+    ax.set_xlabel(f"{x}" + (f" ({unit})" if unit else ""))
+    ax.set_ylabel(f"{y}" + (f" ({unit})" if unit else ""))
+    ax.set_title(f"{x} vs {y} (n={len(data)}; dashed line = identity)")
+    path = os.path.join(out_dir, "figures", f"scatter_{_slug(x)}_vs_{_slug(y)}.png")
+    _save(fig, path)
+    return {"type": "scatter", "path": path, "x": x, "y": y, "n": int(len(data)),
+            "caption": f"Scatter of {x} against {y} on the raw scale (n={len(data)}); "
+                       "dashed line is the identity line.",
+            "code": "scripts/lib/figures.py:scatter_pair"}
+
+
 def finalize(figures: list[dict[str, Any]], out_dir: str) -> dict[str, Any]:
     """Add sha256 and relative paths; write figures/index.json."""
     index: list[dict[str, Any]] = []

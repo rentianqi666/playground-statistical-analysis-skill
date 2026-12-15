@@ -25,17 +25,17 @@ NUMERIC_HINTS = re.compile(
 )
 
 
-def strip_units(text: str) -> tuple[float | None, bool]:
+def strip_units(text: str, with_meta: bool = False):
     """Turn a possibly unit-bearing numeric string into a float.
 
     Returns (value, had_unit). Accepts thousands separators, percent, unicode minus
     and a trailing unit token such as mg/L or µg.
     """
     if text is None:
-        return None, False
+        return (None, False, False) if with_meta else (None, False)
     original = str(text).strip()
     if original == "":
-        return None, False
+        return (None, False, False) if with_meta else (None, False)
     token = original.replace("\u2212", "-").replace("−", "-").replace("，", ",")
     had_unit = False
     # percent -> proportion is NOT applied silently; the value is returned as written.
@@ -51,40 +51,70 @@ def strip_units(text: str) -> tuple[float | None, bool]:
         try:
             value = float(match.group(1))
         except ValueError:
-            return None, had_unit
+            return (None, had_unit, False) if with_meta else (None, had_unit)
         if percent:
             value = value / 100.0
             had_unit = True
         else:
             if token != match.group(1).strip():
                 had_unit = True
-        return value, had_unit
+        return (value, had_unit, percent) if with_meta else (value, had_unit)
     try:
-        return float(token), had_unit
+        value = float(token)
+        return (value, had_unit, percent) if with_meta else (value, had_unit)
     except ValueError:
-        return None, had_unit
+        return (None, had_unit, False) if with_meta else (None, had_unit)
 
 
-def normalize_na(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
+def normalize_na(frame: pd.DataFrame,
+                 extra_tokens: Any = None) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Replace NA-like tokens. ``extra_tokens`` may be a list (all columns) or a
+    {column: [tokens]} mapping supplied by the case data dictionary."""
     frame = frame.copy()
     frame.columns = [str(c).strip() for c in frame.columns]
     replaced: dict[str, int] = {}
+    global_tokens = set()
+    column_tokens: dict[str, set[str]] = {}
+    if isinstance(extra_tokens, dict):
+        for column, tokens in extra_tokens.items():
+            values = tokens if isinstance(tokens, (list, tuple, set)) else [tokens]
+            cleaned = {str(t).strip().lower() for t in values if str(t).strip()}
+            if str(column) == "__all__":
+                global_tokens |= cleaned
+            else:
+                column_tokens[str(column)] = cleaned
+    elif isinstance(extra_tokens, (list, tuple, set)):
+        global_tokens = {str(t).strip().lower() for t in extra_tokens if str(t).strip()}
     for column in frame.columns:
         series = frame[column]
+        tokens = set(NA_TOKENS) | global_tokens | column_tokens.get(str(column), set())
         if series.dtype == object or str(series.dtype) in {"string", "str"}:
             stripped = series.astype("string").str.strip()
-            mask = stripped.str.lower().isin(NA_TOKENS)
+            mask = stripped.str.lower().isin(tokens)
             if mask.any():
                 replaced[str(column)] = int(mask.sum())
                 frame.loc[mask, column] = np.nan
             frame[column] = frame[column].replace({"": np.nan})
+        elif pd.api.types.is_numeric_dtype(series):
+            numeric_tokens = []
+            for token in tokens:
+                try:
+                    numeric_tokens.append(float(token))
+                except (TypeError, ValueError):
+                    continue
+            if numeric_tokens:
+                mask = series.isin(numeric_tokens)
+                if bool(mask.any()):
+                    replaced[str(column)] = int(mask.sum())
+                    frame.loc[mask, column] = np.nan
     return frame, {"na_tokens_replaced": replaced}
 
 
 def coerce_columns(frame: pd.DataFrame, force_numeric: list[str] | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
     frame = frame.copy()
     log: dict[str, Any] = {"coerced_numeric": [], "coercion_failures": {}, "unit_stripped": {},
-                           "kept_categorical": [], "unrecognized_columns": []}
+                           "kept_categorical": [], "unrecognized_columns": [],
+                           "percent_to_proportion": {}, "scale_changes": []}
     force_numeric = force_numeric or []
     for column in frame.columns:
         series = frame[column]
@@ -101,7 +131,20 @@ def coerce_columns(frame: pd.DataFrame, force_numeric: list[str] | None = None) 
         ratio = float(numeric_like.mean())
         hinted = bool(NUMERIC_HINTS.search(str(column))) or str(column) in force_numeric
         if ratio >= 0.95 or (hinted and ratio >= 0.6):
-            converted = series.map(lambda s: strip_units(s)[0] if pd.notna(s) else np.nan)
+            meta = series.map(lambda s: strip_units(s, with_meta=True) if pd.notna(s) else (np.nan, False, False))
+            converted = meta.map(lambda item: item[0])
+            percent_mask = meta.map(lambda item: bool(item[2]))
+            percent_count = int(percent_mask.sum())
+            if percent_count:
+                log["percent_to_proportion"][str(column)] = percent_count
+                log["scale_changes"].append({
+                    "column": str(column),
+                    "from": "percent string (e.g. '25%')",
+                    "to": "proportion (0.25)",
+                    "count": percent_count,
+                    "note": "the unit label (%) no longer applies to the converted value; "
+                            "descriptive statistics and figures use the proportion scale",
+                })
             failure_mask = pd.notna(series) & converted.isna()
             failures = int(failure_mask.sum())
             if failures:
@@ -118,6 +161,24 @@ def coerce_columns(frame: pd.DataFrame, force_numeric: list[str] | None = None) 
             log["kept_categorical"].append(str(column))
             frame[column] = series.astype("string").str.strip()
     return frame, log
+
+
+def duplicate_id_report(frame: pd.DataFrame, id_columns: list[str]) -> dict[str, Any]:
+    """Rows sharing an identifier that is expected to be unique (not the same as identical rows)."""
+    report: dict[str, Any] = {}
+    for column in id_columns:
+        if column not in frame.columns:
+            continue
+        values = frame[column].dropna()
+        duplicates = int(values.duplicated().sum())
+        if duplicates:
+            report[str(column)] = {
+                "rows_with_repeated_id": duplicates,
+                "unique_ids": int(values.nunique()),
+                "note": "same identifier appears in several rows; decide whether these are true "
+                        "repeated measurements or a duplicated import before treating them as duplicates",
+            }
+    return report
 
 
 def remove_duplicates(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -171,6 +232,11 @@ def drop_incomplete(frame: pd.DataFrame, columns: list[str]) -> tuple[pd.DataFra
 def flag_outliers(frame: pd.DataFrame, numeric_columns: list[str]) -> tuple[pd.DataFrame, dict[str, Any]]:
     frame = frame.copy()
     report: dict[str, Any] = {"rule": "IQR 1.5x and MAD robust z |z|>3.5; values are flagged, not removed",
+                              "flag_semantics": {
+                                  "iqr_outliers": "single-rule flag (IQR 1.5x)",
+                                  "mad_outliers": "single-rule flag (MAD robust z, |z|>3.5)",
+                                  "both_flags": "consensus flag: both rules agree",
+                              },
                               "columns": {}}
     for column in numeric_columns:
         if column not in frame.columns:

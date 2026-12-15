@@ -40,7 +40,8 @@ def parse_case_json(path: str | None) -> dict[str, Any]:
     """Load case.json; never fail the whole run because of a malformed file."""
     info: dict[str, Any] = {
         "path": path, "found": False, "raw": None, "case_id": None,
-        "data_candidates": [], "dictionary_text": [], "contract_fields": [], "notes": [],
+        "data_candidates": [], "dictionary_text": [], "contract_fields": [],
+        "missing_codes": [], "notes": [],
     }
     if not path or not os.path.isfile(path):
         return info
@@ -60,6 +61,7 @@ def parse_case_json(path: str | None) -> dict[str, Any]:
         info["data_candidates"] = collect_path_strings(raw)
         info["dictionary_text"] = collect_dictionary_strings(raw)
         info["contract_fields"] = collect_contract_fields(raw)
+        info["missing_codes"] = collect_missing_codes(raw)
     elif isinstance(raw, list):
         info["data_candidates"] = collect_path_strings(raw)
     return info
@@ -132,6 +134,14 @@ def collect_contract_fields(node: Any) -> list[str]:
 
     def walk(value: Any) -> None:
         if isinstance(value, dict):
+            # JSON-Schema style: {"properties": {...}, "required": [...]}
+            properties = value.get("properties")
+            if isinstance(properties, dict):
+                found.extend(str(k).strip() for k in properties if str(k).strip())
+                required = value.get("required")
+                if isinstance(required, (list, tuple)):
+                    found.extend(str(item).strip() for item in required
+                                 if isinstance(item, str) and item.strip())
             for key, item in value.items():
                 if str(key).strip().lower() in CONTRACT_KEYS:
                     if isinstance(item, (list, tuple)):
@@ -157,6 +167,62 @@ def collect_contract_fields(node: Any) -> list[str]:
         if item and item not in unique and len(item) <= 60:
             unique.append(item)
     return unique[:80]
+
+
+MISSING_KEYS = {
+    "missing_values", "missing_codes", "missingvalue", "missingvalues",
+    "sentinel_values", "sentinel_codes", "sentinel", "na_values", "na_codes",
+    "null_values", "null_codes", "missing_tokens", "missing_tokens_by_column",
+}
+
+
+def collect_missing_codes(node: Any) -> Any:
+    """Collect dictionary-declared missing/sentinel tokens (list or {column: tokens})."""
+    found: list[str] = []
+    per_column: dict[str, set[str]] = {}
+
+    def take(value: Any, column: str | None = None) -> None:
+        if isinstance(value, (list, tuple, set)):
+            items = list(value)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(item, (list, tuple, set, str)):
+                    if isinstance(item, str):
+                        values = re.split(r"[,\s]+", item)
+                    else:
+                        values = [str(v) for v in item]
+                    for token in values:
+                        token = str(token).strip()
+                        if token:
+                            per_column.setdefault(str(key).strip(), set()).add(token)
+                else:
+                    take(item, str(key))
+            return
+        else:
+            items = [value]
+        for item in items:
+            token = str(item).strip()
+            if not token:
+                continue
+            if column is None:
+                found.append(token)
+            else:
+                per_column.setdefault(column, set()).add(token)
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if str(key).strip().lower() in MISSING_KEYS:
+                    take(item)
+                walk(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+
+    walk(node)
+    if per_column:
+        return {column: sorted(tokens) for column, tokens in per_column.items()}
+    return sorted(set(found))
 
 
 def resolve_path(candidate: str, roots: list[str]) -> str | None:
@@ -252,7 +318,21 @@ def read_json_table(path: str) -> tuple[pd.DataFrame, dict[str, Any]]:
     return frame, meta
 
 
-def read_sqlite(path: str, sql: str | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
+def _table_semantic_score(table: dict[str, Any], text_lower: str) -> int:
+    if not text_lower:
+        return 0
+    names = [str(table.get("table", ""))]
+    names.extend(str(col.get("name", "")) for col in table.get("columns", []) if isinstance(col, dict))
+    score = 0
+    for name in names:
+        for token in re.split(r"[^a-zA-Z0-9]+", name.lower()):
+            if len(token) >= 3 and token in text_lower:
+                score += 1
+    return score
+
+
+def read_sqlite(path: str, sql: str | None = None,
+                task_text: str | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
     meta: dict[str, Any] = {"loader": "sqlite", "tables": [], "queries": []}
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
@@ -280,9 +360,19 @@ def read_sqlite(path: str, sql: str | None = None) -> tuple[pd.DataFrame, dict[s
         else:
             if not table_info:
                 raise RuntimeError(f"database {path} has no tables")
-            best = sorted([t for t in table_info if "rows" in t], key=lambda t: t["rows"], reverse=True)[0]
+            candidates = [t for t in table_info if "rows" in t]
+            text_lower = (task_text or "").lower()
+            scored = [(_table_semantic_score(t, text_lower), t.get("rows", 0), t) for t in candidates]
+            scored.sort(key=lambda item: (-item[0], -item[1]))
+            best = scored[0][2]
+            method = "semantic_match" if scored and scored[0][0] > 0 else "largest_table"
+            meta["table_candidates"] = [
+                {"table": item[2].get("table"), "rows": item[1], "semantic_score": item[0]}
+                for item in scored
+            ]
+            meta["table_selection"] = method
             query = f'SELECT * FROM "{best["table"]}"'
-            meta["queries"].append({"sql": query, "source": "largest_table", "table": best["table"]})
+            meta["queries"].append({"sql": query, "source": method, "table": best["table"]})
         frame = pd.read_sql_query(query, conn)
     finally:
         conn.close()
@@ -291,7 +381,8 @@ def read_sqlite(path: str, sql: str | None = None) -> tuple[pd.DataFrame, dict[s
     return frame, meta
 
 
-def load_table(path: str, sql: str | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
+def load_table(path: str, sql: str | None = None,
+               task_text: str | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
     lower = path.lower()
     if lower.endswith((".csv", ".tsv", ".txt")):
         return read_csv_like(path)
@@ -304,18 +395,82 @@ def load_table(path: str, sql: str | None = None) -> tuple[pd.DataFrame, dict[st
     if lower.endswith(".json"):
         return read_json_table(path)
     if lower.endswith((".db", ".sqlite", ".sqlite3")):
-        return read_sqlite(path, sql=sql)
+        return read_sqlite(path, sql=sql, task_text=task_text)
     raise RuntimeError(f"unsupported data file extension: {path}")
 
 
+CONTRACT_SKIP_TOKENS = {
+    "json", "result", "output", "outputs", "fields", "field", "required", "contract",
+    "the", "and", "for", "with", "case", "task", "type", "value", "values", "string",
+    "number", "list", "object", "null", "true", "false", "example", "output_contract",
+    "required_fields", "description", "properties", "items", "schema", "format",
+    "交付", "输出契约", "字段", "说明", "类型",
+}
+CONTRACT_NAME_RE = re.compile(r"^[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_.\u4e00-\u9fff]{0,59}$")
+
+
+def _walk_contract_json(node: Any, add) -> None:
+    if isinstance(node, dict):
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for key in properties:
+                add(key)
+        required = node.get("required")
+        if isinstance(required, (list, tuple)):
+            for item in required:
+                if isinstance(item, str):
+                    add(item)
+        for key, item in node.items():
+            if str(key).lower() in CONTRACT_KEYS:
+                if isinstance(item, dict):
+                    for name in item:
+                        add(name)
+                elif isinstance(item, (list, tuple)):
+                    for entry in item:
+                        if isinstance(entry, str):
+                            add(entry)
+                        elif isinstance(entry, dict):
+                            name = entry.get("name") or entry.get("field") or entry.get("key")
+                            if isinstance(name, str):
+                                add(name)
+                elif isinstance(item, str):
+                    for part in re.split(r"[,\s]+", item):
+                        add(part)
+            _walk_contract_json(item, add)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _walk_contract_json(item, add)
+
+
 def parse_task_md(text: str | None) -> dict[str, Any]:
-    """Extract the expected output fields and any stated constraints from task.md."""
+    """Extract the expected output fields from task.md.
+
+    Recognised shapes: a keyword section ("输出契约"/"output_contract"/"required fields"),
+    markdown tables inside that section, ```json fenced blocks (a contract object or a
+    JSON Schema with properties/required), and inline `"required": [...]`/`"properties": {...}`
+    fragments. Everything found is recorded with its source count in contract_sources.
+    """
     info: dict[str, Any] = {"found": bool(text), "required_fields": [], "contract_excerpt": None,
-                            "units_mentioned": [], "notes": []}
+                            "units_mentioned": [], "notes": [], "contract_sources": {}}
     if not text:
         return info
     lines = [line.rstrip() for line in text.splitlines()]
     lowered = [line.lower() for line in lines]
+    fields: list[str] = []
+
+    def add(name: Any) -> None:
+        name = str(name).strip().strip("`")
+        if not name or name.lower() in CONTRACT_SKIP_TOKENS:
+            return
+        if not CONTRACT_NAME_RE.match(name):
+            return
+        if name not in fields:
+            fields.append(name)
+
+    def bump(source: str, count: int) -> None:
+        if count > 0:
+            info["contract_sources"][source] = info["contract_sources"].get(source, 0) + count
+
     start = None
     for index, line in enumerate(lowered):
         if any(keyword in line for keyword in CONTRACT_KEYWORDS):
@@ -323,23 +478,45 @@ def parse_task_md(text: str | None) -> dict[str, Any]:
                 start = index
                 break
     if start is not None:
-        excerpt = lines[start:start + 40]
+        excerpt = lines[start:start + 60]
         info["contract_excerpt"] = "\n".join(excerpt)[:4000]
-        fields: list[str] = []
-        skip_tokens = {"json", "result", "output", "outputs", "fields", "field",
-                       "required", "contract", "the", "and", "for", "with", "case",
-                       "task", "type", "value", "values", "string", "number", "list",
-                       "object", "null", "true", "false", "example", "output_contract",
-                       "required_fields", "交付", "输出契约", "字段"}
+        before = len(fields)
         for line in excerpt[1:]:
             for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]{1,40}", line):
-                token_lower = token.lower()
-                if token_lower in skip_tokens:
-                    continue
                 if "_" in token and len(token) >= 3:
-                    fields.append(token)
-        seen: set[str] = set()
-        info["required_fields"] = [f for f in fields if not (f in seen or seen.add(f))][:60]
+                    add(token)
+            if line.strip().startswith("|"):
+                cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+                if cells:
+                    match = re.match(r"^`?([A-Za-z_\u4e00-\u9fff][A-Za-z0-9_.\u4e00-\u9fff]{1,59})`?$",
+                                     cells[0])
+                    if match:
+                        add(match.group(1))
+        bump("keyword_section", len(fields) - before)
+
+    for match in re.finditer(r"```(?:json|JSON)?\s*\n(.*?)```", text, re.S):
+        block = match.group(1)
+        try:
+            obj = json.loads(block)
+        except Exception:
+            continue
+        before = len(fields)
+        _walk_contract_json(obj, add)
+        bump("json_code_block", len(fields) - before)
+
+    for match in re.finditer(r'"required"\s*:\s*\[([^\]]*)\]', text):
+        before = len(fields)
+        for name in re.findall(r'"([A-Za-z_][A-Za-z0-9_.]{1,60})"', match.group(1)):
+            add(name)
+        bump("json_schema_required", len(fields) - before)
+
+    for match in re.finditer(r'"properties"\s*:\s*\{(.*?)\}', text, re.S):
+        before = len(fields)
+        for name in re.findall(r'"([A-Za-z_][A-Za-z0-9_.]{1,60})"\s*:', match.group(1)):
+            add(name)
+        bump("json_schema_properties", len(fields) - before)
+
+    info["required_fields"] = fields[:80]
     for match in UNIT_PATTERN.finditer(text):
         unit = match.group(1)
         if unit not in info["units_mentioned"]:

@@ -1,0 +1,84 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "rigorous-case-stats result.json (core fields)",
+  "type": "object",
+  "required": ["case_id", "status", "primary_result", "analysis", "data", "cleaning", "descriptive", "inference", "contract", "qa", "run_manifest"],
+  "properties": {
+    "case_id": {"type": "string"},
+    "status": {"enum": ["complete", "partial", "failed"]},
+    "generated_at_utc": {"type": "string"},
+    "primary_result": {
+      "type": "object",
+      "required": ["test", "p_raw", "effect_size", "estimand"],
+      "properties": {
+        "test": {"type": ["string", "null"]},
+        "statistic_name": {"type": ["string", "null"]},
+        "statistic": {"type": ["number", "null"]},
+        "df": {"type": ["array", "number", "null"]},
+        "p_raw": {"type": ["number", "null"]},
+        "p_adjusted": {"type": ["number", "null"]},
+        "estimand": {"type": ["string", "null"]},
+        "effect_size": {
+          "type": ["object", "null"],
+          "properties": {
+            "name": {"type": ["string", "null"]},
+            "value": {"type": ["number", "null"]},
+            "ci95": {"type": ["array", "null"]}
+          }
+        },
+        "ci95": {"type": ["array", "null"]},
+        "selection_reason": {"type": ["string", "null"]}
+      }
+    },
+    "analysis": {
+      "type": "object",
+      "required": ["design", "alpha"],
+      "properties": {
+        "design": {"type": "string"},
+        "primary_test": {"type": ["string", "null"]},
+        "alpha": {"type": "number"},
+        "multiple_comparison": {"type": "string"},
+        "selection_rule": {"type": "string"},
+        "paired": {"type": "boolean"}
+      }
+    },
+    "data": {"type": "object"},
+    "cleaning": {"type": "object"},
+    "descriptive": {"type": "object"},
+    "assumptions": {"type": "object"},
+    "inference": {"type": "object"},
+    "effect_sizes": {"type": "object"},
+    "confidence_intervals": {"type": "object"},
+    "uncertainty": {"type": "object"},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "human_confirmation": {"type": "array", "items": {"type": "string"}},
+    "sources": {"type": "object"},
+    "change_log": {"type": "array", "items": {"type": "string"}},
+    "contract": {
+      "type": "object",
+      "properties": {
+        "required_fields": {"type": "array", "items": {"type": "string"}},
+        "present": {"type": "array"},
+        "missing": {"type": "array", "items": {"type": "string"}},
+        "unmapped": {"type": "array", "items": {"type": "string"}},
+        "type_issues": {"type": "array"},
+        "parse_status": {"type": "string"},
+        "coverage": {"type": ["number", "null"]}
+      }
+    },
+    "qa": {"type": "object"},
+    "run_manifest": {"type": "object"},
+    "artifacts": {"type": "object"},
+    "n": {"type": ["number", "null"]},
+    "mean": {"type": ["number", "null"]},
+    "sd": {"type": ["number", "null"]},
+    "median": {"type": ["number", "null"]},
+    "p_value": {"type": ["number", "null"]},
+    "effect_size": {"type": ["number", "null"]},
+    "effect_size_name": {"type": ["string", "null"]},
+    "ci_lower": {"type": ["number", "null"]},
+    "ci_upper": {"type": ["number", "null"]},
+    "test": {"type": ["string", "null"]},
+    "conclusion": {"type": ["string", "null"]}
+  }
+}

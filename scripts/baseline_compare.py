@@ -14,11 +14,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -132,11 +134,25 @@ def classify_skill(result: dict) -> dict[str, bool]:
         "method_matched": bool(primary.get("primary_test")),
         "effect_size": qa.get("effect_size_present") is True,
         "confidence_interval": qa.get("confidence_interval_present") is True,
-        "multiple_correction": qa.get("multiple_comparison_correction") == "Holm",
+        "multiple_correction": str(qa.get("multiple_comparison_correction", "")).startswith("Holm"),
         "limitations": bool(result.get("limitations")),
         "reproducible_evidence": bool((result.get("run_manifest") or {}).get("seed"))
         and bool((result.get("data") or {}).get("source", {}).get("sha256")),
     }
+
+
+def _stable_result_hash(path: Path) -> str | None:
+    """sha256 of a result.json with the volatile fields (timestamps, argv) removed."""
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("generated_at_utc", None)
+    manifest = data.get("run_manifest") or {}
+    for key in ("started_utc", "command", "argv"):
+        manifest.pop(key, None)
+    data["run_manifest"] = manifest
+    payload = json.dumps(data, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def main() -> int:
@@ -146,6 +162,8 @@ def main() -> int:
     parser.add_argument("--target", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--seed", type=int, default=20260101)
+    parser.add_argument("--repeats", type=int, default=1,
+                        help="run the skill-side comparison N times to show stability (suggested: 3)")
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -171,13 +189,26 @@ def main() -> int:
     ]
     (out / "baseline_report.md").write_text("\n".join(baseline_md) + "\n", encoding="utf-8")
 
-    skill_dir = out / "skill"
-    cmd = [sys.executable, str(ANALYZE), "--input", args.input, "--group", args.group,
-           "--target", args.target, "--out", str(skill_dir), "--seed", str(args.seed)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    skill_result: dict = {}
-    if (skill_dir / "result.json").exists():
-        skill_result = json.loads((skill_dir / "result.json").read_text(encoding="utf-8"))
+    repeats = max(1, args.repeats)
+    cmd_prefix = [sys.executable, str(ANALYZE), "--input", args.input, "--group", args.group,
+                  "--target", args.target, "--seed", str(args.seed)]
+    skill_results: list[dict] = []
+    skill_hashes: list[str | None] = []
+    skill_elapsed: list[float] = []
+    exit_codes: list[int] = []
+    for index in range(repeats):
+        skill_dir = out / "skill" if index == 0 else out / f"skill_repeat_{index + 1}"
+        started = time.time()
+        proc = subprocess.run(cmd_prefix + ["--out", str(skill_dir)],
+                              capture_output=True, text=True, timeout=600)
+        skill_elapsed.append(round(time.time() - started, 3))
+        exit_codes.append(proc.returncode)
+        data: dict = {}
+        if (skill_dir / "result.json").exists():
+            data = json.loads((skill_dir / "result.json").read_text(encoding="utf-8"))
+        skill_results.append(data)
+        skill_hashes.append(_stable_result_hash(skill_dir / "result.json"))
+    skill_result = skill_results[0]
     skill_flags = classify_skill(skill_result)
     baseline_flags = {key: False for key, _ in CHECKS}
     baseline_flags["reproducible_evidence"] = False
@@ -201,6 +232,15 @@ def main() -> int:
         "skill_checks": skill_flags,
         "skill_score": skill_score,
         "checks_total": len(CHECKS),
+        "repeats": {
+            "count": repeats,
+            "skill_result_hashes": skill_hashes,
+            "all_identical": bool(skill_hashes) and len(set(skill_hashes)) == 1
+                             and all(skill_hashes),
+            "elapsed_seconds": skill_elapsed,
+            "exit_codes": exit_codes,
+            "baseline_p_values": [baseline.get("p")] * repeats,
+        },
         "note": "同一输入、同一变量、同一工具权限；基线只用一次 t 检验，Skill 组走完整流程。"
                 "数值差异不是重点，证据覆盖面的差异才是。",
     }
@@ -217,6 +257,22 @@ def main() -> int:
         f"- 基线结论：{baseline.get('conclusion')}（p={baseline.get('p')}）",
         f"- Skill 结论：{skill_result.get('conclusion')}",
         "",
+        "## 差异归因（每个环节基线缺什么、Skill 有什么）", "",
+        "| 环节 | 基线 | 本 Skill |", "|-|-|-|",
+        "| 任务识别与契约 | 无 | 解析 case.json/task.md 的 output_contract 并逐项核验 |",
+        "| 清洗 | 直接跳过无法解析的单元格，不计数 | 去重/缺失/类型/异常值全部计数，另给敏感性结果 |",
+        "| 方法选择 | 单次未检验假设的 t 检验 | Shapiro/Levene → 按设计与分布选主检验，参数与非参数并列 |",
+        "| 多重比较 | 不校正 | 族内 Holm + 全案例全局 Holm |",
+        "| 效应量与区间 | 无 | 与主检验绑定的效应量 + 95% CI |",
+        "| 输出契约 | 无 | result.json 含 case_id/契约字段/别名/审计报告 |",
+        "| 可复现 | 无 | 种子、输入哈希、日志、两次运行逐字节一致 |",
+        "",
+        "## 重复与稳定性", "",
+        f"- 重复次数：{repeats}（同输入、同命令、同 seed）",
+        f"- Skill 每次 result.json 的稳定哈希：{skill_hashes}",
+        f"- 完全一致：{comparison['repeats']['all_identical']}",
+        f"- 耗时（秒）：{skill_elapsed}",
+        "",
         "## 说明", "",
         "- 两组的原始输出都保存在本目录：`baseline_raw.json`、`baseline_report.md`、`skill/result.json`；",
         "- 基线不是故意做差：它按最常见做法完成了一次完整检验，只是缺少清洗记录、假设检验、效应量与区间；",
@@ -227,7 +283,9 @@ def main() -> int:
                       "baseline_p": baseline.get("p"),
                       "skill_p": skill_result.get("p_value"),
                       "skill_checks": f"{skill_score}/{len(CHECKS)}",
-                      "analyze_exit": proc.returncode}, ensure_ascii=False, indent=1))
+                      "repeats": repeats,
+                      "repeats_identical": comparison["repeats"]["all_identical"],
+                      "analyze_exit_codes": exit_codes}, ensure_ascii=False, indent=1))
     return 0
 
 

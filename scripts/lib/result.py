@@ -8,17 +8,22 @@ from typing import Any
 
 import pandas as pd
 
-from . import util
+from . import stats_core, util
 
 ALIAS_FIELDS = ("n", "mean", "sd", "median", "p_value", "effect_size", "ci_lower", "ci_upper", "test")
+NUMERIC_FIELDS = {"n", "mean", "sd", "median", "p_value", "effect_size", "ci_lower", "ci_upper", "alpha"}
 
 
 def contract_check(result: dict[str, Any], required_fields: list[str]) -> dict[str, Any]:
     present: list[dict[str, Any]] = []
     missing: list[str] = []
+    type_issues: list[dict[str, Any]] = []
     for field in required_fields:
         if field in result:
-            present.append({"field": field, "location": "top_level", "value_present": result[field] is not None})
+            value = result[field]
+            present.append({"field": field, "location": "top_level", "value_present": value is not None})
+            if field in NUMERIC_FIELDS and value is not None and not isinstance(value, (int, float)):
+                type_issues.append({"field": field, "expected": "number", "got": type(value).__name__})
         else:
             nested = _find_nested(result, field)
             if nested is not None:
@@ -29,9 +34,14 @@ def contract_check(result: dict[str, Any], required_fields: list[str]) -> dict[s
         "required_fields": required_fields,
         "present": present,
         "missing": missing,
+        "unmapped": missing,
+        "type_issues": type_issues,
+        "parse_status": "ok" if required_fields else "no_machine_readable_contract",
         "coverage": (round(len(present) / len(required_fields), 4) if required_fields else None),
-        "note": "Fields come from task.md's output contract section and --contract-fields; "
-                "a field that cannot be computed is listed in missing and in limitations, never invented.",
+        "note": "Fields come from task.md (keyword section, markdown table, JSON code block, JSON-Schema "
+                "required/properties) and case.json (output_contract / required array) plus --contract-fields; "
+                "a field that cannot be computed is listed in missing and in limitations, never invented; "
+                "number-typed aliases are type-checked.",
     }
 
 
@@ -76,19 +86,20 @@ def write_descriptive_table(descriptive: dict[str, Any], path: str) -> int:
 
 def write_inference_table(inference: dict[str, Any], path: str) -> int:
     rows: list[dict[str, Any]] = []
-    primary = inference.get("primary") or {}
-    if primary:
-        rows.append(_summary_row("primary", primary))
+    canonical = inference.get("primary_result") or {}
+    if canonical.get("p_raw") is not None:
+        rows.append(_canonical_row("primary", canonical))
     for item in inference.get("others", []):
-        rows.append(_summary_row(f"{item.get('outcome')} ~ {item.get('group')}", item.get("result") or {},
-                                 outcome=item.get("outcome"), group=item.get("group")))
+        other = stats_core.primary_result(item.get("result") or {})
+        rows.append(_canonical_row(f"{item.get('outcome')} ~ {item.get('group')}", other,
+                                   outcome=item.get("outcome"), group=item.get("group")))
     for item in inference.get("correlations", []):
         result = item.get("result") or {}
         rows.append({
             "label": f"corr {item.get('x')} x {item.get('y')}",
             "test": "Pearson / Spearman",
             "p": result.get("pearson_p"),
-            "p_adjusted": item.get("p_holm"),
+            "p_adjusted": item.get("p_global_holm", item.get("p_holm")),
             "effect": result.get("pearson_r"),
             "effect_name": "Pearson r",
             "ci_low": (result.get("pearson_ci95") or [None, None])[0],
@@ -99,8 +110,9 @@ def write_inference_table(inference: dict[str, Any], path: str) -> int:
         result = item.get("result") or {}
         rows.append({
             "label": f"assoc {item.get('a')} x {item.get('b')}",
-            "test": result.get("test"),
-            "p": result.get("p"),
+            "test": result.get("primary_test") or result.get("test"),
+            "p": result.get("primary_p", result.get("p")),
+            "p_adjusted": item.get("p_global_holm", item.get("p_holm")),
             "effect": result.get("cramers_v"),
             "effect_name": "Cramer's V",
             "ci_low": (result.get("cramers_v_ci95") or [None, None])[0],
@@ -112,23 +124,25 @@ def write_inference_table(inference: dict[str, Any], path: str) -> int:
     return len(rows)
 
 
-def _summary_row(label: str, result: dict[str, Any], outcome: str | None = None,
-                 group: str | None = None) -> dict[str, Any]:
-    effect = result.get("effect_size") or {}
-    row: dict[str, Any] = {"label": label, "outcome": outcome, "group": group,
-                           "test": result.get("primary_test")}
-    ttest = result.get("ttest_welch") or result.get("ttest_student") or {}
-    row["statistic"] = ttest.get("t") or (result.get("anova") or {}).get("F") or \
-        (result.get("kruskal_wallis") or {}).get("H") or (result.get("welch_anova") or {}).get("F")
-    row["df"] = ttest.get("df")
-    row["p"] = ttest.get("p") or (result.get("anova") or {}).get("p") or \
-        (result.get("kruskal_wallis") or {}).get("p") or (result.get("welch_anova") or {}).get("p")
-    row["effect_name"] = effect.get("name") or result.get("effect_size_name")
-    row["effect"] = effect.get("value") if isinstance(effect, dict) else None
-    ci = (effect.get("ci95") if isinstance(effect, dict) else None) or []
-    row["ci_low"] = ci[0] if len(ci) == 2 else None
-    row["ci_high"] = ci[1] if len(ci) == 2 else None
-    return row
+def _canonical_row(label: str, canonical: dict[str, Any], outcome: str | None = None,
+                   group: str | None = None) -> dict[str, Any]:
+    effect = canonical.get("effect_size") or {}
+    ci = canonical.get("ci95") or []
+    return {
+        "label": label,
+        "outcome": outcome,
+        "group": group,
+        "test": canonical.get("test"),
+        "statistic_name": canonical.get("statistic_name"),
+        "statistic": canonical.get("statistic"),
+        "df": canonical.get("df"),
+        "p": canonical.get("p_raw"),
+        "p_adjusted": canonical.get("p_adjusted"),
+        "effect_name": effect.get("name"),
+        "effect": effect.get("value"),
+        "ci_low": ci[0] if len(ci) == 2 else None,
+        "ci_high": ci[1] if len(ci) == 2 else None,
+    }
 
 
 def render_report(result: dict[str, Any]) -> str:
@@ -177,32 +191,43 @@ def render_report(result: dict[str, Any]) -> str:
                      f"{_fmt(stats.get('median'))} | {_fmt(stats.get('iqr'))} | {stats.get('unit') or '未标注'} |")
     lines.append("")
     lines.append("## 4. 假设检验与方法选择")
+    canonical = result.get("primary_result") or {}
     if primary:
-        lines.append(f"- 建议主检验：**{primary.get('primary_test')}**")
+        lines.append(f"- 主检验：**{canonical.get('test') or '（未选出）'}**"
+                     "（检验、统计量、p、效应量、区间统一来自 primary_result）")
         normality = primary.get("normality") or {}
-        lines.append(f"- 正态性（Shapiro-Wilk）：全部组在 α=0.05 下正态 = {normality.get('all_groups_normal_at_alpha')}")
+        lines.append(f"- 正态性（Shapiro-Wilk；n>5000 时 D'Agostino K²）：全部组正常 = "
+                     f"{normality.get('all_groups_normal_at_alpha')}")
         variance = primary.get("variance") or {}
         lines.append(f"- 方差齐性（Levene, center=median）：p = {_fmt(variance.get('p'))}，"
                      f"方差相等 = {variance.get('equal_variance_at_alpha')}")
         lines.append("- 方法选择理由：见 `references/test_selection.md` 决策树；参数与非参数结果同时给出，不因显著性反复换方法。")
+        alpha = (result.get("analysis") or {}).get("alpha")
+        lines.append(f"- alpha = {alpha}；多重比较：{(result.get('analysis') or {}).get('multiple_comparison')}")
+        lines.append("- 全案例全局 Holm 校正族：所有主检验 + 相关 + 分类关联（见 inference.global_holm）。")
     lines.append("")
     lines.append("## 5. 主要结果")
-    if primary:
-        ttest = primary.get("ttest_welch") or primary.get("ttest_student") or {}
-        anova = primary.get("anova") or {}
-        kruskal = primary.get("kruskal_wallis") or {}
-        effect = primary.get("effect_size") or {}
-        diff = primary.get("mean_difference") or {}
-        lines.append(f"- 检验统计量：t/F/H = {_fmt(ttest.get('t') or anova.get('F') or kruskal.get('H'))}，"
-                     f"p = {_fmt(ttest.get('p') or anova.get('p') or kruskal.get('p'))}")
+    if primary and canonical.get("p_raw") is not None:
+        effect = canonical.get("effect_size") or {}
+        stat_name = canonical.get("statistic_name") or "统计量"
+        lines.append(f"- 主检验：{canonical.get('test')}")
+        p_adjusted = canonical.get("p_adjusted")
+        adjusted_text = (f"，全局 Holm 校正 p = {_fmt(p_adjusted)}"
+                         if p_adjusted is not None else "")
+        lines.append(f"- 检验统计量：{stat_name} = {_fmt(canonical.get('statistic'))}，"
+                     f"p = {_fmt(canonical.get('p_raw'))}{adjusted_text}")
         if effect.get("value") is not None:
-            ci = effect.get("ci95") or [None, None]
+            ci = canonical.get("ci95") or [None, None]
             lines.append(f"- 效应量：{effect.get('name')} = {_fmt(effect.get('value'))}，"
-                         f"95% CI [{_fmt(ci[0])}, {_fmt(ci[1])}]（{effect.get('direction')}）")
-        if diff.get("estimate") is not None:
+                         f"95% CI [{_fmt(ci[0])}, {_fmt(ci[1])}]"
+                         f"（{effect.get('direction') or canonical.get('estimand') or ''}）")
+        diff = primary.get("mean_difference") or {}
+        if isinstance(diff, dict) and diff.get("estimate") is not None:
             ci = diff.get("ci95") or [None, None]
             lines.append(f"- 均值差：{_fmt(diff.get('estimate'))}，95% CI [{_fmt(ci[0])}, {_fmt(ci[1])}]（{diff.get('direction')}）")
         lines.append("- 解释规则：p 值只说明“在零假设下出现这么极端结果的概率”，不等于效应大小，也不等于实际意义。")
+        if result.get("conclusion"):
+            lines.append(f"- 一句话结论：{result.get('conclusion')}")
     lines.append("")
     lines.append("## 6. 不确定性与限制")
     for item in result.get("limitations") or []:
