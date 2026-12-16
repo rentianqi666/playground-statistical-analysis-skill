@@ -1,7 +1,9 @@
 # 最小调用示例（示例数据，非正式案例）
 
 > 本节数字全部来自**合成示例** `examples/example_input.csv`，用于说明接口与输出形态，
-> **不是**任何正式案例的结果，也不冒充正式结果。版本：v2（2026-12-15）。
+> **不是**任何正式案例的结果，也不冒充正式结果。版本：v3（2026-12-16）。
+> v3 的数值与本示例相同；新增字段（`p_value_primary`/`*_legacy`、`contract_status`、
+> `contract.mapped/optional_fields`）不改变统计结果。
 
 ## 运行
 
@@ -89,6 +91,6 @@ python scripts/analyze.py \
 ## 复现
 
 ```bash
-python scripts/selftest.py                 # 34/34
+python scripts/selftest.py                 # 43/43
 python scripts/analyze.py ... --seed 20260101   # 两次运行除时间戳外逐字节一致
 ```

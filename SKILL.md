@@ -11,12 +11,20 @@ description: Run one statistical case end to end from /input/case.json — clean
 
 ## 运行卡（先读这一段）
 
+**执行顺序：显式参数优先，自动发现只做兜底。** 任务/用户给了输入路径、分组与结局变量
+就显式传入；不要用自动发现覆盖它们。
+
 ```bash
-# 唯一入口（Skill 安装在 /skills/weekly-skill）
+# 首选：显式给出任务里点名的输入、分组与结局（Skill 安装在 /skills/weekly-skill）
+python /skills/weekly-skill/scripts/analyze.py \
+  --case-json /input/case.json --task-md /input/task.md \
+  --input /input/data.csv --group <group_col> --target <target_col> \
+  --out /app/output --seed 20260101
+
+# 兜底：没有显式参数时才自动发现（结果写入 sources.input_discovery）
 python /skills/weekly-skill/scripts/analyze.py --out /app/output --seed 20260101
-# 不传 --case-json / --task-md 时，脚本自动回退到 /input/case.json、/input/task.md
-# （再退到当前目录的 case.json / task.md），并把发现结果写进 sources.input_discovery。
-# 数据源：case.json 声明的文件 → /input → /app/work → 当前目录自动扫描。
+# 自动发现：/input/case.json、/input/task.md（再退当前目录）；数据从 case.json 声明 →
+# /input → /app/work → 当前目录扫描；找不到时 status=failed 并列出搜索位置。
 # python3 缺失时用 python；脚本自行解析模块路径，不依赖 cd。
 ```
 
@@ -62,10 +70,22 @@ python /skills/weekly-skill/scripts/analyze.py --out /app/output --seed 20260101
 | `figures/*.png` + `figures/index.json` | 箱线图+点、直方图、QQ、散点（相关/配对）、相关热图；sha256 与图注 |
 | `logs/run.log` | 运行日志 |
 
-`result.json` 顶层固定有 `case_id`、`status`（`complete/partial/failed`）、
-`primary_result` 与常用别名（`n/mean/sd/median/p_value/effect_size/effect_size_name/
-ci_lower/ci_upper/test/conclusion`）。**别名只从 `primary_result` 派生，
-不再用 `or` 在各检验之间猜主结果（p=0.0 也会被保留）。**
+`result.json` 顶层固定有 `case_id`、`status`（= `analysis_status`，`complete/partial/failed`）、
+`contract_status`（`complete/partial/not_checked`，与分析状态**分开**）、`primary_result`
+与两层字段：
+
+- **主检验轨**（分析结论只用这一轨，与 `test`/`primary_result` 一致）：
+  `p_value`、`effect_size`、`effect_size_name`、`ci_lower`、`ci_upper`、`test`、`conclusion`；
+  显式别名 `p_value_primary`、`effect_size_primary`、`effect_name_primary`、`test_primary`；
+- **v1 兼容轨**（只用于对比，绝不作为结论）：`p_value_legacy`、`effect_size_legacy`、
+  `effect_size_legacy_name`、`ci_lower_legacy`、`ci_upper_legacy`、`test_legacy`。
+
+**主检验不可计算时，顶层 `test`/`p_value` 保持为空并写 limitations——不会悄悄用 Pearson 相关替代**
+（只有在根本没做任何组间/配对分析、纯相关任务时，相关结果才会作为顶层结果）。
+`contract` 里：`required_fields` 只来自契约的必填定义（关键词段落、Markdown 表格、
+contract 对象、JSON-Schema 的 `required`）；JSON-Schema 的 `properties` 记为
+`optional_fields`，**不会**被当成必填；`mapped` 记录语义别名命中（如 `effect_name` →
+`effect_size_name`）；契约缺失只改 `contract_status`，**不改 `analysis_status`**。
 
 ## 工作流程（按顺序做）
 
@@ -84,7 +104,8 @@ ci_lower/ci_upper/test/conclusion`）。**别名只从 `primary_result` 派生�
      **保留原值**，另给剔除版敏感性结果。
 4. **描述统计**：n、缺失、均值、SD(ddof=1)、中位数、Q1/Q3、IQR、最小/最大、CV、偏度、峰度；
    分类变量频数与占比；标注单位与口径。数值型“类别编码”列（class/group/type…，2–12 个水平）
-   会进入分组候选（`data.variable_types.group_like_numeric`）。
+   记为分组候选（`group_like_numeric`），**只有 task.md 明确点名该列时才作为默认分组**
+   （`group_like_used`）；显式 `--group` 永远最高优先。
 5. **假设检验**（`references/test_selection.md`）：
    - 正态性：Shapiro-Wilk（3≤n≤5000）；**n>5000 用 D'Agostino K²，测不了就记 not_assessed，
      不得当“通过”**；样本量 <3 不检验；
@@ -106,8 +127,9 @@ ci_lower/ci_upper/test/conclusion`）。**别名只从 `primary_result` 派生�
 10. **解释**（`references/interpretation.md`）：区分统计显著/实际意义，给可写与不可写的句子，
     列不适用条件、剩余不确定性与人工确认点；结论句由 `primary_result` 生成。
 11. **组装与自检**：写 `result.json`、`audit_report.json`，跑
-    `python scripts/selftest.py`（34 项：7 类情形 + 主检验映射 + p=0 + 配对 + alpha +
-    契约 Schema + 零方差 + 重复编号 + SQLite 失败 + 默认发现 + 确定性）。
+    `python scripts/selftest.py`（43 项：7 类情形 + 主检验映射 + 双轨字段 + p=0 + 配对 +
+    alpha + 契约 Schema/别名/properties 可选/状态拆分 + 零方差 + 重复编号 + SQLite 失败 +
+    默认发现 + 数值类别按任务名分组 + 无静默相关回退 + 确定性）。
 
 ## 硬性规则
 
@@ -115,6 +137,7 @@ ci_lower/ci_upper/test/conclusion`）。**别名只从 `primary_result` 派生�
 - 三组及以上不得套两样本 t；假设未检验不得套参数方法；零方差必须记录。
 - 每个结论必须绑定**与主检验一致**的效应量与 95% CI；`p<0.05` 不等于“证明有效”。
 - 配对数据必须用配对方法；无法配对就报错（partial + 原因），**不得静默按独立样本处理**。
+- 主检验不可计算时顶层 p 值保持空，**不得死回退到 Pearson 相关**顶替组间/配对的结论。
 - 多重比较必须校正（族内 + 全局）；不得为凑显著反复换检验。
 - 无法计算/无法解释/单位不明/结果异常：写 `limitations` / `uncertainty` /
   `human_confirmation`，`status` 至少 `partial`，**不得静默忽略**。
@@ -132,7 +155,7 @@ ci_lower/ci_upper/test/conclusion`）。**别名只从 `primary_result` 派生�
 | `--paired` 参数不全 | 拒绝配对（`limitations` 写明），p 值保持空，**不会退回独立样本或相关性** |
 | scipy 不可用 | 描述统计照常，推断 `not_computable` 并写明 |
 | matplotlib 不可用 | 图记 `skipped`，数值不受影响 |
-| 契约字段无法计算 | 列入 `contract.missing`/`limitations`/`human_confirmation`，不伪造 |
+| 契约字段无法匹配 | 先按语义别名匹配（`contract.mapped`）；仍缺失则 `contract_status=partial` + `limitations`，不伪造；`analysis_status` 不变 |
 
 ## 参考文件
 

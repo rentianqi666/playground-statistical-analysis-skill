@@ -1,8 +1,8 @@
 # TEST_MATRIX — 本地测试矩阵
 
-运行：`python scripts/selftest.py`（34 项，全部为合成/脱敏数据，不接触正式案例）
+运行：`python scripts/selftest.py`（43 项，全部为合成/脱敏数据，不接触正式案例）
 与 `python scripts/baseline_compare.py ... --repeats 3`。
-最近一次结果：**34/34 通过**（2026-12-15，Python 3.12 / numpy 2.3 / pandas 3.0 / scipy 1.18）。
+最近一次结果：**43/43 通过**（2026-12-16，Python 3.12 / numpy 2.3 / pandas 3.0 / scipy 1.18）。
 
 | 类别 | 夹具/场景 | 期望行为 | 对应检查 |
 |-|-|-|-|
@@ -29,6 +29,12 @@
 | Fisher 主 p | 2×2 期望 2.5 | `primary_test`=Fisher exact，`primary_p`=Fisher p | 2x2 expected<5 makes Fisher primary |
 | 默认发现 | cwd 下 case.json/task.md/data.csv | 零参数运行即可找到三者并解析契约 | zero-argument run finds inputs |
 | SQLite 失败 | 查询不存在的表 | `status=partial` + 展示可见表 `lab` | SQLite failure -> partial + tables |
+| 契约别名 | task.md 要求 `effect_name` | 映射到 `effect_size_name`，`contract.mapped` 记录，不判 missing | contract alias: effect_name maps |
+| Schema 可选 | `properties` 含 4 字段、`required` 仅 2 个 | 必填只有 required；`effect_size/optional_note` 入 `optional_fields` | properties are optional |
+| 状态拆分 | 契约要求一个不存在的字段 | `analysis_status=complete`、`contract_status=partial` | status separation |
+| 数值类别默认 | task.md 点名 `class_id`，零参数 | `group_like_used=['class_id']`，默认做主检验（按 class 分组） | numeric class default |
+| 无静默回退 | 每组常数（全组零方差）但相关可算 | 顶层 `test/p_value` 为空；`p_value_legacy` 仍可对照 | no silent Pearson fallback |
+| 双轨字段 | MW 主检验 | `p_value==p_value_primary`；`p_value_legacy==Welch p` | dual track |
 | 对照 | 合成 3 组示例 | 基线 0/10、Skill 10/10；3 次结果哈希一致 | `baseline_compare.py --repeats 3` |
 
 ## 手动/补充验证

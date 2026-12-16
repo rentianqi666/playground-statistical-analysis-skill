@@ -34,11 +34,13 @@
 | `limitations[]` / `human_confirmation[]` | 限制与待确认事项（`partial/failed` 必有） |
 | `sources` | `case_json`、`task_md`、`data_file`、`data_sha256`、`task_contract_excerpt`、`contract_sources`、`input_discovery`、`missing_codes_used`、`dictionary_entries`、`discovery_notes` |
 | `change_log[]` | 本次实际执行的步骤（按顺序） |
-| `contract` | `required_fields`、`present[]`、`missing[]`、`unmapped[]`、`type_issues[]`、`parse_status`、`coverage`、`note` |
-| `qa` | `raw_rows`、`clean_rows`、`duplicates_removed`、`zero_imputation_used`、`missing_values_imputed`、`assumption_checks_present`、`zero_variance_recorded`、`effect_size_present`、`confidence_interval_present`、`primary_result_present`、`alias_p_matches_primary_result`、`alias_effect_matches_primary_result`、`p_zero_preserved`、`alpha_used`、`multiple_comparison_correction`、`global_holm_present`、`deterministic_design`、`primary_conclusion_visible` |
+| `contract` | `required_fields`、`optional_fields`、`present[]`（含 `match`: exact/nested/alias/normalized）、`mapped[]`、`missing[]`、`unmapped[]`、`type_issues[]`、`optional_present[]`、`optional_missing[]`、`parse_status`、`coverage`、`note` |
+| `qa` | `raw_rows`、`clean_rows`、`duplicates_removed`、`zero_imputation_used`、`missing_values_imputed`、`assumption_checks_present`、`zero_variance_recorded`、`effect_size_present`、`confidence_interval_present`、`primary_result_present`、`alias_p_matches_primary_result`、`alias_effect_matches_primary_result`、`top_level_test_matches_primary`、`no_silent_correlation_fallback`、`analysis_status`、`contract_status`、`primary_track_present`、`legacy_track_present`、`p_zero_preserved`、`alpha_used`、`multiple_comparison_correction`、`global_holm_present`、`deterministic_design`、`primary_conclusion_visible` |
 | `run_manifest` | `command`、`argv`、`seed`、`python`、`versions`、`started_utc`、`rounding`、`determinism` |
 | `artifacts` | 各产物相对路径（含 `audit_report`） |
-| 顶层别名 | `n`、`mean`、`sd`、`median`、`p_value`、`effect_size`、`effect_size_name`、`ci_lower`、`ci_upper`、`test`、`conclusion` —— 全由 `primary_result` 派生 |
+| 顶层字段（主检验轨） | `n`、`mean`、`sd`、`median`、`p_value`、`effect_size`、`effect_size_name`、`ci_lower`、`ci_upper`、`test`、`conclusion`、`p_value_primary`、`effect_size_primary`、`effect_name_primary`、`test_primary` —— 全由 `primary_result` 派生 |
+| 顶层字段（v1 legacy 轨） | `p_value_legacy`、`effect_size_legacy`、`effect_size_legacy_name`、`ci_lower_legacy`、`ci_upper_legacy`、`test_legacy` —— 只作对比，不作结论 |
+| 状态 | `status`（= `analysis_status`，`complete/partial/failed`）、`contract_status`（`complete/partial/not_checked`）；`results_by_test` 收录主检验中实际计算成功的检验节点 |
 
 ## `inference.primary` 子结构（按设计）
 
@@ -57,9 +59,15 @@
 ## 契约核验
 
 - 字段来源：`task.md` 关键词段、Markdown 表格、```json 代码块、JSON Schema
-  `required`/`properties`、`"required":[...]` 片段；`case.json` 的 `output_contract` /
-  `required` / `properties`；命令行 `--contract-fields`。
-- 逐个检查：顶层存在（`location=top_level`）→ 嵌套存在 → 都没有 → `missing`/`unmapped`；
-  数值型别名做类型检查（`type_issues`）；
-- 缺失字段写入 `limitations` 与 `human_confirmation`，**绝不伪造数值**；
-- 无法解析到任何字段时 `parse_status=no_machine_readable_contract`，仍保留完整证据与别名。
+  `required`、`"required":[...]` 片段；`case.json` 的 `output_contract` / `required`；
+  命令行 `--contract-fields`。JSON Schema 的 `properties` **只记为可选**（`optional_fields`），
+  不会当必填；`case.json` 的 `properties` 同理记入 `contract_optional_fields`。
+- 逐个检查：顶层存在（`location=top_level`, `match=exact`）→ 嵌套存在（nested）→
+  语义别名（alias，如 `effect_name`→`effect_size_name`、`sample_size`→`n`，记入 `mapped`）→
+  归一化名称（normalized）→ 都没有才进 `missing`/`unmapped`；数值型字段做类型检查（`type_issues`）。
+- 契约缺失只影响 `contract_status=partial`，写入 `limitations` 与 `human_confirmation`，
+  **不改变 `analysis_status`/`status`**，**绝不伪造数值**；
+- 无法解析到任何字段时 `contract_status=not_checked`、`parse_status=no_machine_readable_contract`，
+  仍保留完整证据与别名。
+- 主检验不可计算时顶层 `test`/`p_value` 为空；只有完全没有组间/配对分析时，Pearson 相关才会
+  作为顶层结果（`test="Pearson correlation"`）。

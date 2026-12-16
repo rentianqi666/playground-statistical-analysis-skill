@@ -2,10 +2,12 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "rigorous-case-stats result.json (core fields)",
   "type": "object",
-  "required": ["case_id", "status", "primary_result", "analysis", "data", "cleaning", "descriptive", "inference", "contract", "qa", "run_manifest"],
+  "required": ["case_id", "status", "analysis_status", "contract_status", "primary_result", "analysis", "data", "cleaning", "descriptive", "inference", "contract", "qa", "run_manifest"],
   "properties": {
     "case_id": {"type": "string"},
     "status": {"enum": ["complete", "partial", "failed"]},
+    "analysis_status": {"enum": ["complete", "partial", "failed"]},
+    "contract_status": {"enum": ["complete", "partial", "not_checked", "pending"]},
     "generated_at_utc": {"type": "string"},
     "primary_result": {
       "type": "object",
@@ -58,10 +60,14 @@
       "type": "object",
       "properties": {
         "required_fields": {"type": "array", "items": {"type": "string"}},
+        "optional_fields": {"type": "array", "items": {"type": "string"}},
         "present": {"type": "array"},
+        "mapped": {"type": "array"},
         "missing": {"type": "array", "items": {"type": "string"}},
         "unmapped": {"type": "array", "items": {"type": "string"}},
         "type_issues": {"type": "array"},
+        "optional_present": {"type": "array"},
+        "optional_missing": {"type": "array", "items": {"type": "string"}},
         "parse_status": {"type": "string"},
         "coverage": {"type": ["number", "null"]}
       }
@@ -79,6 +85,14 @@
     "ci_lower": {"type": ["number", "null"]},
     "ci_upper": {"type": ["number", "null"]},
     "test": {"type": ["string", "null"]},
-    "conclusion": {"type": ["string", "null"]}
+    "conclusion": {"type": ["string", "null"]},
+    "p_value_primary": {"type": ["number", "null"]},
+    "effect_size_primary": {"type": ["number", "null"]},
+    "effect_name_primary": {"type": ["string", "null"]},
+    "test_primary": {"type": ["string", "null"]},
+    "p_value_legacy": {"type": ["number", "null"]},
+    "effect_size_legacy": {"type": ["number", "null"]},
+    "test_legacy": {"type": ["string", "null"]},
+    "results_by_test": {"type": "object"}
   }
 }

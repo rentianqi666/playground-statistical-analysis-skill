@@ -2,7 +2,7 @@
 
 - 题目：`challenge-c0e1e220`（统计分析与结果解读，ARMI:2611.000144v2）
 - 作品：`rigorous-case-stats` —— 可在 Agent 中调用的统计分析与结果解读 Skill（纯文本资源）
-- 版本：v2（2026-12-15）；上一版 attempt 161712 得 75.33 分（当前第 2）
+- 版本：v3（2026-12-16）；v1 attempt 161712 得 75.33（当前并列第 2），v2 attempt 164342 得 70.33（第 67）
 - GitHub：<https://github.com/rentianqi666/playground-statistical-analysis-skill>
 - 许可：未声明许可证即保留全部权利；本目录内容仅用于本题评审
 
@@ -26,14 +26,14 @@
 
 ```
 SKILL.md                     # 入口：运行卡、触发、输入输出、流程、硬性规则、失败降级
-TEST_MATRIX.md               # 本地测试矩阵（34 项自检 → 期望 → 命令）
+TEST_MATRIX.md               # 本地测试矩阵（43 项自检 → 期望 → 命令）
 scripts/analyze.py           # 主入口：默认发现 /input → 清洗 → 假设 → 主检验 → primary_result
 scripts/lib/io_data.py       # 载入 + case.json/task.md 契约解析（段/表/JSON/JSON-Schema）+ 缺失码
 scripts/lib/clean.py         # 缺失/重复/异常值/百分号尺度/重复编号（全部留痕）
 scripts/lib/stats_core.py    # 描述、Shapiro/D'Agostino/Levene、主检验、配对、效应量、CI、Holm、primary_result
 scripts/lib/figures.py       # 箱线图/直方图/QQ/散点/相关热图（matplotlib 可选）
 scripts/lib/result.py        # result.json、表格、报告、契约核验（含类型检查）
-scripts/selftest.py          # 34 项自检
+scripts/selftest.py          # 43 项自检
 scripts/baseline_compare.py  # 基线 vs Skill 对照（--repeats 3）
 scripts/check_package.py     # 文本/体积/frontmatter/凭证合规检查
 references/*.md + *.json     # 清洗、选法、效应量与区间、图表、解释、SQLite、schema、复现、
@@ -102,6 +102,26 @@ python /skills/weekly-skill/scripts/analyze.py --input /input/data.db --sql "SEL
 7. **生态**：`audit_report.json`、`TEST_MATRIX.md`、`references/decision_log.md`、
    `references/result_schema.json`、结果 Schema 与真实字段对齐。
 
+### v3 的关键修复（2026-12-16，第二轮源码级复核）
+
+1. **契约：必填 vs 可选分开**：JSON-Schema `properties` 不再被当作必填（只认 `required`）；
+   `properties` 记为 `optional_fields`；`contract` 增 `optional_fields/optional_present/
+   optional_missing/mapped`。
+2. **契约语义别名映射**：`effect_name` ↔ `effect_size_name`、`sample_size`/`n_used` → `n`、
+   `method`/`test_name` → `test`、`ci_low/ci_high` → `ci_lower/ci_upper` 等；命中写入
+   `contract.mapped`，不再因为命名差异误判缺失。
+3. **状态拆分**：`status`（= `analysis_status`）只描述分析本身；`contract_status`
+   （`complete/partial/not_checked`）单独报告契约满足度。契约缺失不再把分析状态降为 partial。
+4. **双轨字段**：`p_value/effect_size/test` 始终是主检验（与 `primary_result` 一致）；
+   显式 `p_value_primary/effect_size_primary/test_primary`；v1 旧口径保留为
+   `p_value_legacy/effect_size_legacy/test_legacy`（只作对比，不作结论）。
+5. **不再静默回退 Pearson**：尝试过组间/配对分析但主检验不可计算时，顶层 `test`/`p_value`
+   保持为空并写 limitations；只有纯相关任务才让 Pearson 作为顶层结果。
+6. **默认分析路径**：显式参数优先、自动发现兜底；数值类别分组修复——只有 task.md 点名该列
+   （`group_like_used`）才作为默认分组，且不再被 outcome 候选过滤；`--target` 仍可显式选它。
+7. **验证**：自检 43 项（新增契约别名、properties 可选、状态拆分、数值类别默认分组、
+   无静默相关回退、双轨字段）；v1/v2/v3 用同一 UCI 数据跑三版对照。
+
 ## 三、好效果：对照证据（真实运行，可复算）
 
 ### 3.1 自检
@@ -110,7 +130,7 @@ python /skills/weekly-skill/scripts/analyze.py --input /input/data.db --sql "SEL
 python scripts/selftest.py
 ```
 
-结果：**34/34 通过**（两组 t、三组 ANOVA+Tukey、缺失/重复/异常值、零方差、
+结果：**43/43 通过**（两组 t、三组 ANOVA+Tukey、缺失/重复/异常值、零方差、
 小样本、全缺失列、分类关联、确定性、契约段落与 JSON Schema、MW/Student/Welch
 主检验映射与 p 一致、p=0.0 保留、配对 t/Wilcoxon、配对参数不全拒绝、alpha 传播、
 缺失码、重复编号、数值类别编码、Fisher 主 p、零参数默认发现、SQLite 失败 partial）。
@@ -172,3 +192,8 @@ ANOVA 对照 F=7.107 p=0.00331 η²=0.3449 [0.1753, 0.9199]。全部见 `example
   Fisher 主 p；n>5000；零方差记录；全局 Holm；Hedges g 区间修正；alpha 贯通；
   缺失码/百分号/重复编号/数值类别/SQLite 语义选表与失败 partial；
   34 项自检；3 次重复对照；audit_report / TEST_MATRIX / decision_log / result_schema。
+- v3（2026-12-16）：按第二轮源码级复核（豆包 + GPT）做“兼容优先”修复：
+  契约必填/可选分开（properties 不当必填）+ 语义别名映射 + `contract_status` 与
+  `analysis_status` 拆分；双轨字段（主检验轨 + v1 legacy 轨）；禁止主检验不可计算时
+  静默回退 Pearson；数值类别分组只按 task.md 点名且修复 outcome 过滤 bug；
+  显式参数优先、自动发现兜底；43 项自检。

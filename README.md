@@ -9,12 +9,13 @@
 ## 30 秒入口
 
 ```bash
-# 零参数：自动找 /input/case.json、/input/task.md、数据文件（也可在当前目录）
-python scripts/analyze.py --out /app/output --seed 20260101
+# 推荐：显式给出任务点名的输入/分组/结局
+python scripts/analyze.py --case-json /input/case.json --task-md /input/task.md \
+  --input /input/data.csv --group <group_col> --target <target_col> \
+  --out /app/output --seed 20260101
 
-# 最稳：显式变量
-python scripts/analyze.py --input examples/example_input.csv \
-  --group group --target value --out ./out --seed 20260101
+# 兜底：没给参数时才自动找 /input/case.json、/input/task.md、数据文件（也可在当前目录）
+python scripts/analyze.py --out /app/output --seed 20260101
 
 # 看结果
 cat out/result.json      # 主交付物（primary_result 是唯一主检验记录）
@@ -27,18 +28,19 @@ cat out/audit_report.json # 机器可读审计（输入/契约/QA/复现命令�
 `--alpha 0.01`；`--missing-codes "9999,-1"`；SQLite 用 `--input x.db --sql "..."`。
 
 输入支持 CSV / TSV / Excel / JSON / SQLite。失败或降级会写进 `limitations`，
-`status` 为 `complete/partial/failed`，**不会伪造缺失数字**。
+`status`（= `analysis_status`）为 `complete/partial/failed`；`contract_status`
+（`complete/partial/not_checked`）单独报告契约满足度，**不会伪造缺失数字**。
 
 ## 自检与对照
 
 ```bash
-python scripts/selftest.py                       # 34 项自检
+python scripts/selftest.py                       # 43 项自检
 python scripts/baseline_compare.py --input examples/example_input.csv \
   --group group --target value --out ./compare --repeats 3   # 基线 0/10 vs Skill 10/10
 python scripts/check_package.py --dir .          # 文本/体积/frontmatter/凭证
 ```
 
-最近结果：自检 34/34；对照 10/10 且三次重复稳定；示例见 `examples/example_run.md`；
+最近结果：自检 43/43；对照 10/10 且三次重复稳定；示例见 `examples/example_run.md`；
 测试矩阵见 `TEST_MATRIX.md`；方法决策记录见 `references/decision_log.md`。
 
 ## 设计要点
@@ -53,7 +55,12 @@ python scripts/check_package.py --dir .          # 文本/体积/frontmatter/凭
   异常值双规则标记但保留原值；重复编号单独报告。
 - **多重比较两层**：族内 Holm + 全案例全局 Holm（`p_global_holm`）。
 - **契约核验**：task.md 段落/表格/JSON 代码块/JSON Schema + case.json 契约键；
-  逐项检查并做数值类型检查；缺失字段如实标记。
+  必填只认 `required`（`properties` 是可选）、语义别名映射写入 `mapped`；
+  契约缺失只降 `contract_status`，不改分析状态；缺失字段如实标记。
+- **双轨字段**：顶层 `p_value/effect_size/test` 始终是主检验；v1 旧口径放
+  `*_legacy` 只作对比；主检验不可计算时**不静默回退 Pearson**。
+- **数值类别分组**：只有 task.md 点名该列时才默认分组（`group_like_used`），
+  显式 `--group` 最高优先。
 - **诚实失败**：SQLite 失败 → partial + 可见表；配对参数不全 → 拒绝；
   缺 scipy → 推断 not_computable；缺 matplotlib → 图 skipped。
 

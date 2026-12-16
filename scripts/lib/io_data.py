@@ -41,7 +41,7 @@ def parse_case_json(path: str | None) -> dict[str, Any]:
     info: dict[str, Any] = {
         "path": path, "found": False, "raw": None, "case_id": None,
         "data_candidates": [], "dictionary_text": [], "contract_fields": [],
-        "missing_codes": [], "notes": [],
+        "contract_optional_fields": [], "missing_codes": [], "notes": [],
     }
     if not path or not os.path.isfile(path):
         return info
@@ -61,6 +61,7 @@ def parse_case_json(path: str | None) -> dict[str, Any]:
         info["data_candidates"] = collect_path_strings(raw)
         info["dictionary_text"] = collect_dictionary_strings(raw)
         info["contract_fields"] = collect_contract_fields(raw)
+        info["contract_optional_fields"] = collect_contract_properties(raw)
         info["missing_codes"] = collect_missing_codes(raw)
     elif isinstance(raw, list):
         info["data_candidates"] = collect_path_strings(raw)
@@ -129,19 +130,22 @@ CONTRACT_KEYS = {
 
 
 def collect_contract_fields(node: Any) -> list[str]:
-    """Collect required output field names declared inside case.json."""
+    """Collect REQUIRED output field names declared inside case.json.
+
+    JSON-Schema semantics are honoured: `properties` only defines which fields exist
+    (they are optional unless listed in `required`); only `required` marks a field as
+    mandatory. Contract objects (output_contract: {...}) list mandatory fields by key.
+    """
     found: list[str] = []
 
     def walk(value: Any) -> None:
         if isinstance(value, dict):
-            # JSON-Schema style: {"properties": {...}, "required": [...]}
             properties = value.get("properties")
-            if isinstance(properties, dict):
-                found.extend(str(k).strip() for k in properties if str(k).strip())
-                required = value.get("required")
-                if isinstance(required, (list, tuple)):
-                    found.extend(str(item).strip() for item in required
-                                 if isinstance(item, str) and item.strip())
+            required = value.get("required")
+            looks_like_schema = isinstance(properties, dict) or str(value.get("type", "")).lower() == "object"
+            if looks_like_schema and isinstance(required, (list, tuple)):
+                found.extend(str(item).strip() for item in required
+                             if isinstance(item, str) and item.strip())
             for key, item in value.items():
                 if str(key).strip().lower() in CONTRACT_KEYS:
                     if isinstance(item, (list, tuple)):
@@ -156,6 +160,30 @@ def collect_contract_fields(node: Any) -> list[str]:
                         found.extend(str(k).strip() for k in item if str(k).strip())
                     elif isinstance(item, str):
                         found.extend(part.strip() for part in re.split(r"[,\s]+", item) if part.strip())
+                walk(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+
+    walk(node)
+    unique: list[str] = []
+    for item in found:
+        if item and item not in unique and len(item) <= 60:
+            unique.append(item)
+    return unique[:80]
+
+
+def collect_contract_properties(node: Any) -> list[str]:
+    """Collect field names declared under JSON-Schema `properties` (OPTIONAL unless also
+    listed in `required`). Used for contract alias checking, never for mandatory checks."""
+    found: list[str] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            properties = value.get("properties")
+            if isinstance(properties, dict):
+                found.extend(str(k).strip() for k in properties if str(k).strip())
+            for item in value.values():
                 walk(item)
         elif isinstance(value, (list, tuple)):
             for item in value:
@@ -409,37 +437,38 @@ CONTRACT_SKIP_TOKENS = {
 CONTRACT_NAME_RE = re.compile(r"^[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_.\u4e00-\u9fff]{0,59}$")
 
 
-def _walk_contract_json(node: Any, add) -> None:
+def _walk_contract_json(node: Any, add_required, add_optional=None) -> None:
     if isinstance(node, dict):
         properties = node.get("properties")
         if isinstance(properties, dict):
             for key in properties:
-                add(key)
+                # properties = optional fields; required list decides what is mandatory
+                (add_optional or add_required)(key)
         required = node.get("required")
         if isinstance(required, (list, tuple)):
             for item in required:
                 if isinstance(item, str):
-                    add(item)
+                    add_required(item)
         for key, item in node.items():
             if str(key).lower() in CONTRACT_KEYS:
                 if isinstance(item, dict):
                     for name in item:
-                        add(name)
+                        add_required(name)
                 elif isinstance(item, (list, tuple)):
                     for entry in item:
                         if isinstance(entry, str):
-                            add(entry)
+                            add_required(entry)
                         elif isinstance(entry, dict):
                             name = entry.get("name") or entry.get("field") or entry.get("key")
                             if isinstance(name, str):
-                                add(name)
+                                add_required(name)
                 elif isinstance(item, str):
                     for part in re.split(r"[,\s]+", item):
-                        add(part)
-            _walk_contract_json(item, add)
+                        add_required(part)
+            _walk_contract_json(item, add_required, add_optional)
     elif isinstance(node, (list, tuple)):
         for item in node:
-            _walk_contract_json(item, add)
+            _walk_contract_json(item, add_required, add_optional)
 
 
 def parse_task_md(text: str | None) -> dict[str, Any]:
@@ -450,13 +479,15 @@ def parse_task_md(text: str | None) -> dict[str, Any]:
     JSON Schema with properties/required), and inline `"required": [...]`/`"properties": {...}`
     fragments. Everything found is recorded with its source count in contract_sources.
     """
-    info: dict[str, Any] = {"found": bool(text), "required_fields": [], "contract_excerpt": None,
-                            "units_mentioned": [], "notes": [], "contract_sources": {}}
+    info: dict[str, Any] = {"found": bool(text), "required_fields": [], "optional_fields": [],
+                            "contract_excerpt": None, "units_mentioned": [], "notes": [],
+                            "contract_sources": {}}
     if not text:
         return info
     lines = [line.rstrip() for line in text.splitlines()]
     lowered = [line.lower() for line in lines]
     fields: list[str] = []
+    optional: list[str] = []
 
     def add(name: Any) -> None:
         name = str(name).strip().strip("`")
@@ -466,6 +497,15 @@ def parse_task_md(text: str | None) -> dict[str, Any]:
             return
         if name not in fields:
             fields.append(name)
+
+    def add_optional(name: Any) -> None:
+        name = str(name).strip().strip("`")
+        if not name or name.lower() in CONTRACT_SKIP_TOKENS:
+            return
+        if not CONTRACT_NAME_RE.match(name):
+            return
+        if name not in optional and name not in fields:
+            optional.append(name)
 
     def bump(source: str, count: int) -> None:
         if count > 0:
@@ -501,7 +541,7 @@ def parse_task_md(text: str | None) -> dict[str, Any]:
         except Exception:
             continue
         before = len(fields)
-        _walk_contract_json(obj, add)
+        _walk_contract_json(obj, add, add_optional)
         bump("json_code_block", len(fields) - before)
 
     for match in re.finditer(r'"required"\s*:\s*\[([^\]]*)\]', text):
@@ -511,12 +551,13 @@ def parse_task_md(text: str | None) -> dict[str, Any]:
         bump("json_schema_required", len(fields) - before)
 
     for match in re.finditer(r'"properties"\s*:\s*\{(.*?)\}', text, re.S):
-        before = len(fields)
+        before = len(optional)
         for name in re.findall(r'"([A-Za-z_][A-Za-z0-9_.]{1,60})"\s*:', match.group(1)):
-            add(name)
-        bump("json_schema_properties", len(fields) - before)
+            add_optional(name)
+        bump("json_schema_properties_optional", len(optional) - before)
 
     info["required_fields"] = fields[:80]
+    info["optional_fields"] = [name for name in optional if name not in fields][:80]
     for match in UNIT_PATTERN.finditer(text):
         unit = match.group(1)
         if unit not in info["units_mentioned"]:

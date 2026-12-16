@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any
 
 import pandas as pd
@@ -13,35 +14,107 @@ from . import stats_core, util
 ALIAS_FIELDS = ("n", "mean", "sd", "median", "p_value", "effect_size", "ci_lower", "ci_upper", "test")
 NUMERIC_FIELDS = {"n", "mean", "sd", "median", "p_value", "effect_size", "ci_lower", "ci_upper", "alpha"}
 
+# Semantic aliases for output-contract fields. The hidden contract may name the same
+# quantity differently (effect_name vs effect_size_name, sample_size vs n, ...);
+# an alias hit is reported as `mapped` in contract.present, never silently counted as exact.
+CONTRACT_ALIASES = {
+    "effect_name": ["effect_size_name", "effect_name_primary", "effect_size_legacy_name"],
+    "effect_size_name": ["effect_name", "effect_name_primary", "effect_size_legacy_name"],
+    "effect_name_primary": ["effect_size_name", "effect_name"],
+    "p": ["p_value"],
+    "pval": ["p_value"],
+    "pvalue": ["p_value"],
+    "p_val": ["p_value"],
+    "sample_size": ["n"],
+    "sample_n": ["n"],
+    "n_used": ["n"],
+    "n_samples": ["n"],
+    "method": ["test", "test_primary"],
+    "test_name": ["test", "test_primary"],
+    "ci_low": ["ci_lower"],
+    "ci_high": ["ci_upper"],
+    "lower_ci": ["ci_lower"],
+    "upper_ci": ["ci_upper"],
+    "effect": ["effect_size"],
+    "effect_size_value": ["effect_size"],
+    "caseid": ["case_id"],
+}
 
-def contract_check(result: dict[str, Any], required_fields: list[str]) -> dict[str, Any]:
+
+def _norm_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def _field_present(result: dict[str, Any], field: str) -> tuple[str, Any, str] | None:
+    """Locate a contract field: exact top-level, nested, semantic alias, normalised alias."""
+    if field in result:
+        return ("top_level", result[field], "exact")
+    nested = _find_nested(result, field)
+    if nested is not None:
+        return (nested, True, "nested")
+    aliases = CONTRACT_ALIASES.get(field.lower(), [])
+    for target in aliases:
+        if target in result:
+            return (f"alias:{target}", result[target], "alias")
+        nested = _find_nested(result, target)
+        if nested is not None:
+            return (f"alias:{nested}", True, "alias")
+    normalized = _norm_name(field)
+    for key in result:
+        if isinstance(key, str) and key != field and _norm_name(key) == normalized:
+            return (f"normalized:{key}", result[key], "normalized")
+    return None
+
+
+def contract_check(result: dict[str, Any], required_fields: list[str],
+                   optional_fields: list[str] | None = None) -> dict[str, Any]:
     present: list[dict[str, Any]] = []
     missing: list[str] = []
     type_issues: list[dict[str, Any]] = []
+    mapped: list[dict[str, Any]] = []
     for field in required_fields:
-        if field in result:
-            value = result[field]
-            present.append({"field": field, "location": "top_level", "value_present": value is not None})
-            if field in NUMERIC_FIELDS and value is not None and not isinstance(value, (int, float)):
+        hit = _field_present(result, field)
+        if hit is None:
+            missing.append(field)
+            continue
+        location, value, match = hit
+        present.append({"field": field, "location": location, "value_present": value is not None,
+                        "match": match})
+        if match != "exact":
+            mapped.append({"requested": field, "matched": location, "match": match})
+        target_name = location.split(":", 1)[-1]
+        if field in NUMERIC_FIELDS or target_name in NUMERIC_FIELDS:
+            if value is not None and not isinstance(value, (int, float)):
                 type_issues.append({"field": field, "expected": "number", "got": type(value).__name__})
+    optional_present: list[dict[str, Any]] = []
+    optional_missing: list[str] = []
+    for field in (optional_fields or []):
+        if field in required_fields:
+            continue
+        hit = _field_present(result, field)
+        if hit is None:
+            optional_missing.append(field)
         else:
-            nested = _find_nested(result, field)
-            if nested is not None:
-                present.append({"field": field, "location": nested, "value_present": True})
-            else:
-                missing.append(field)
+            optional_present.append({"field": field, "location": hit[0], "match": hit[2]})
     return {
         "required_fields": required_fields,
+        "optional_fields": optional_fields or [],
         "present": present,
         "missing": missing,
         "unmapped": missing,
+        "mapped": mapped,
         "type_issues": type_issues,
+        "optional_present": optional_present,
+        "optional_missing": optional_missing,
         "parse_status": "ok" if required_fields else "no_machine_readable_contract",
         "coverage": (round(len(present) / len(required_fields), 4) if required_fields else None),
-        "note": "Fields come from task.md (keyword section, markdown table, JSON code block, JSON-Schema "
-                "required/properties) and case.json (output_contract / required array) plus --contract-fields; "
-                "a field that cannot be computed is listed in missing and in limitations, never invented; "
-                "number-typed aliases are type-checked.",
+        "note": "Required fields come from task.md (keyword section, markdown table, JSON code block, "
+                "JSON-Schema `required`) and case.json (output_contract / required) plus --contract-fields; "
+                "JSON-Schema `properties` without `required` are OPTIONAL and never counted as missing. "
+                "A required field is matched exactly, nested, by semantic alias (reported in `mapped`) "
+                "or by normalised name; an unmatched field is listed in `missing` and never invented. "
+                "Contract completeness is reported separately as contract_status and does not by itself "
+                "downgrade the analysis status.",
     }
 
 

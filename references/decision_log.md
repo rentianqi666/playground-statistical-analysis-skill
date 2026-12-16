@@ -27,9 +27,19 @@
 | D-21 | 结论措辞：区分统计显著/实际意义；不作因果或“证明有效” | 题面明确要求 | 结论由 `primary_result` 生成，措辞模板见 interpretation.md |
 | D-22 | 对照协议：同输入/同权限、3 次重复、差异归因；基线不是故意做差 | 使用增益要可验证 | 只加文本与工具，不预制正式案例答案 |
 | D-23 | 不提交预制答案、不编造缺失数据；失败写 `partial/failed` + 原因 | 题面硬约束与诚实性 | `status` 可能不是 complete，但可信 |
+| D-24 | 契约必填只认 `required` / contract 对象 / 关键词段落；JSON-Schema `properties` 记为 `optional_fields` | `properties` 是字段定义，不是必填声明；把定义当必填会凭空制造缺失项 | 必填集合准确；`optional_present/optional_missing` 仍可查 |
+| D-25 | 契约字段做语义别名匹配（`effect_name` ↔ `effect_size_name` 等），命中记入 `contract.mapped` | 命名差异不等于字段缺失 | 不再因别名把 `contract_status` 误判为 partial |
+| D-26 | `analysis_status` 与 `contract_status` 分开；契约缺失只降 `contract_status` 并写 limitations | 单一 status 混合两种语义会误导 | 分析是否有效看 `analysis_status`，交付是否齐看 `contract_status` |
+| D-27 | 顶层 `p_value/effect_size/test` 保持主检验一致；v1 旧口径放 `*_legacy` 仅作对比 | 兼容不能以破坏统计一致性为代价 | 读取旧字段者仍可对照，但不把旧 p 当结论 |
+| D-28 | 主检验不可计算时顶层 p/test 留空；禁止静默回退 Pearson（只有纯相关任务才让相关作顶层结果） | 相关性不是组间/配对问题的答案 | 任务要求与顶层 `test` 不再错配 |
+| D-29 | 数值类别分组只在 task.md 点名该列时默认生效（`group_like_used`）；显式 `--group` 最高优先；修复被 outcome 过滤的 bug | 不能仅凭 dtype/唯一值猜角色 | Wine-like 默认路径可复现按 class 分组；无关数值编码列不被误用 |
+| D-30 | 显式参数优先、自动发现只做兜底；找不到时报错并列出搜索位置 | 降低 Agent 选择不同运行路径的概率 | 输入来源写入 `sources.input_discovery` |
 
 > 版本记录：v1（2026-12-14，attempt 161712，75.33 分）→ v2（2026-12-15）：
 > 修复主检验/别名错配与 p=0 丢失；默认发现 `/input/case.json`、`task.md`；契约解析扩到
 > JSON Schema/代码块/表格；配对实现；Fisher 主 p；n>5000；零方差记录；全局 Holm；
 > Hedges g 区间修正；缺失码按字典；百分号尺度留痕；重复编号；数值类别编码；
 > SQLite 语义选表与失败 partial；3 次重复对照；audit_report。
+> → v3（2026-12-16）：契约必填/可选拆分 + 别名映射 + 状态拆分；双轨字段；
+> 禁止静默回退 Pearson；数值类别分组按任务点名并修复过滤 bug；显式参数优先；
+> 自检 43 项；v1/v2/v3 三版对照。

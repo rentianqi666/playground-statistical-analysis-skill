@@ -211,6 +211,11 @@ def case_primary_mapping(tmp: Path) -> None:
     record("Mann-Whitney primary: effect size is rank-biserial",
            str(data.get("effect_size_name") or "").lower().startswith("rank-biserial"),
            str(data.get("effect_size_name")))
+    record("dual track: p_value == p_value_primary (MW), p_value_legacy == Welch p",
+           data.get("p_value") == data.get("p_value_primary") == mw_p
+           and data.get("p_value_legacy") == (primary.get("ttest_welch") or {}).get("p"),
+           f"p={data.get('p_value')} primary={data.get('p_value_primary')} "
+           f"legacy={data.get('p_value_legacy')}")
 
     rows = ["group,value"]
     for i in range(12):
@@ -446,6 +451,132 @@ def case_sqlite_failure(tmp: Path) -> None:
            f"status={data.get('status')} tables={[t.get('table') for t in tables]}")
 
 
+def case_contract_alias(tmp: Path) -> None:
+    task = tmp / "task_alias.md"
+    task.write_text(
+        "## 输出契约 output_contract\n"
+        "- case_id: 案例编号\n- p_value: 主检验 p 值\n- effect_name: 效应量名称\n",
+        encoding="utf-8",
+    )
+    rows = ["group,value"]
+    for i in range(12):
+        rows.append(f"A,{10 + 0.05 * i}")
+    for i in range(12):
+        rows.append(f"B,{12 + 0.06 * i}")
+    path = tmp / "alias.csv"
+    write_csv(path, "\n".join(rows) + "\n")
+    cmd = [PY, str(ANALYZE), "--input", str(path), "--out", str(tmp / "out_alias"),
+           "--task-md", str(task), "--group", "group", "--target", "value", "--seed", "20260101"]
+    subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    data = json.loads((tmp / "out_alias" / "result.json").read_text(encoding="utf-8"))
+    contract = data.get("contract") or {}
+    mapped = [item.get("requested") for item in (contract.get("mapped") or [])]
+    record("contract alias: effect_name maps to effect_size_name (not missing)",
+           "effect_name" in mapped and "effect_name" not in (contract.get("missing") or []),
+           f"mapped={mapped} missing={contract.get('missing')}")
+    record("contract completeness is reported separately from analysis status",
+           data.get("status") == "complete" and data.get("analysis_status") == "complete"
+           and data.get("contract_status") == "complete",
+           f"status={data.get('status')} contract={data.get('contract_status')}")
+
+
+def case_contract_schema_optional(tmp: Path) -> None:
+    task = tmp / "task_props.md"
+    task.write_text(
+        "# Task\n```json\n"
+        '{"type":"object","properties":{"case_id":{"type":"string"},'
+        '"p_value":{"type":"number"},"effect_size":{"type":"number"},'
+        '"optional_note":{"type":"string"}},"required":["case_id","p_value"]}\n```\n',
+        encoding="utf-8",
+    )
+    rows = ["group,value"]
+    for i in range(12):
+        rows.append(f"A,{10 + 0.05 * i}")
+    for i in range(12):
+        rows.append(f"B,{12 + 0.06 * i}")
+    path = tmp / "props.csv"
+    write_csv(path, "\n".join(rows) + "\n")
+    cmd = [PY, str(ANALYZE), "--input", str(path), "--out", str(tmp / "out_props"),
+           "--task-md", str(task), "--group", "group", "--target", "value", "--seed", "20260101"]
+    subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    data = json.loads((tmp / "out_props" / "result.json").read_text(encoding="utf-8"))
+    contract = data.get("contract") or {}
+    required = contract.get("required_fields") or []
+    optional = contract.get("optional_fields") or []
+    record("JSON-Schema properties are optional; only `required` is mandatory",
+           set(required) == {"case_id", "p_value"}
+           and "effect_size" in optional and "optional_note" in optional
+           and "effect_size" not in (contract.get("missing") or [])
+           and "optional_note" not in (contract.get("missing") or []),
+           f"required={required} optional={optional}")
+
+
+def case_contract_missing_separate(tmp: Path) -> None:
+    task = tmp / "task_missing.md"
+    task.write_text(
+        "## 输出契约 output_contract\n"
+        "- case_id: 案例编号\n- p_value: 主检验 p 值\n- totally_missing_field: 不存在的字段\n",
+        encoding="utf-8",
+    )
+    rows = ["group,value"]
+    for i in range(12):
+        rows.append(f"A,{10 + 0.05 * i}")
+    for i in range(12):
+        rows.append(f"B,{12 + 0.06 * i}")
+    path = tmp / "missing_field.csv"
+    write_csv(path, "\n".join(rows) + "\n")
+    cmd = [PY, str(ANALYZE), "--input", str(path), "--out", str(tmp / "out_missing_field"),
+           "--task-md", str(task), "--group", "group", "--target", "value", "--seed", "20260101"]
+    subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    data = json.loads((tmp / "out_missing_field" / "result.json").read_text(encoding="utf-8"))
+    contract = data.get("contract") or {}
+    record("a missing contract field sets contract_status=partial but leaves analysis_status=complete",
+           data.get("analysis_status") == "complete" and data.get("contract_status") == "partial"
+           and "totally_missing_field" in (contract.get("missing") or []),
+           f"analysis={data.get('analysis_status')} contract={data.get('contract_status')}")
+
+
+def case_numeric_class_default(tmp: Path) -> None:
+    work = tmp / "wine_auto"
+    work.mkdir()
+    (work / "case.json").write_text(json.dumps({"case_id": "wine-auto", "files": ["wine_like.csv"]}),
+                                    encoding="utf-8")
+    (work / "task.md").write_text(
+        "# 任务\n比较三种 class_id 的 feature_a 是否有差异。\n\n## 输出契约\n- case_id: 案例编号\n"
+        "- p_value: 主检验 p 值\n", encoding="utf-8")
+    rows = ["class_id,feature_a,feature_b"]
+    for i in range(30):
+        cls = i % 3
+        rows.append(f"{cls},{10 + cls + i * 0.01:.2f},{20 + cls * 2 + i * 0.02:.2f}")
+    (work / "wine_like.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    cmd = [PY, str(ANALYZE), "--out", str(work / "out"), "--seed", "20260101"]
+    subprocess.run(cmd, capture_output=True, text=True, cwd=str(work), timeout=300)
+    data = json.loads((work / "out" / "result.json").read_text(encoding="utf-8"))
+    primary = (data.get("inference") or {}).get("primary") or {}
+    record("numeric class named in task.md becomes a default grouping variable",
+           primary.get("group") == "class_id" and "class_id" in
+           (((data.get("data") or {}).get("variable_types") or {}).get("group_like_used") or []),
+           f"group={primary.get('group')} test={data.get('test')}")
+
+
+def case_no_silent_fallback(tmp: Path) -> None:
+    rows = ["group,y,x"]
+    for i in range(12):
+        rows.append(f"A,5,{1 + i * 0.1:.2f}")
+        rows.append(f"B,10,{2 + i * 0.1:.2f}")
+    path = tmp / "constant_groups.csv"
+    write_csv(path, "\n".join(rows) + "\n")
+    code, data = run_analyze(path, tmp / "out_constant", "--group", "group", "--target", "y")
+    record("uncomputable group test does not silently fall back to Pearson correlation",
+           data.get("test") is None and data.get("p_value") is None,
+           f"test={data.get('test')} p={data.get('p_value')}")
+    record("v1 legacy p is still exposed separately for comparison",
+           data.get("p_value_legacy") is not None and data.get("p_value") is None,
+           f"legacy={data.get('p_value_legacy')}")
+    record("qa.no_silent_correlation_fallback is True in this case",
+           bool((data.get("qa") or {}).get("no_silent_correlation_fallback")))
+
+
 def main() -> int:
     print(f"python: {PY}")
     print(f"analyze: {ANALYZE}")
@@ -459,7 +590,9 @@ def main() -> int:
                      case_contract, case_primary_mapping, case_p_zero, case_paired, case_alpha,
                      case_missing_codes, case_duplicate_ids, case_numeric_class_group,
                      case_fisher_primary, case_contract_schema, case_default_discovery,
-                     case_sqlite_failure):
+                     case_sqlite_failure, case_contract_alias, case_contract_schema_optional,
+                     case_contract_missing_separate, case_numeric_class_default,
+                     case_no_silent_fallback):
             try:
                 case(tmp)
             except Exception as exc:  # noqa: BLE001
