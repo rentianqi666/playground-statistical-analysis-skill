@@ -11,6 +11,9 @@
 - v4：本目录；**尚未提交**（配额 3/5 已用，剩 2 次；先等评分管线恢复）
 - v4 包检查（加入本文件前）：31 文件 / 364,031 字节 / `check_package.py` **PASS**
 - GitHub repo：`https://github.com/rentianqi666/playground-statistical-analysis-skill`
+- v4 代码/文档快照 GitHub commit：`47f87a5bee2d6c2e884a227c1dc464f8fe1b8295`
+  （本证据文件随后的 docs-only 提交补充；提交平台时以包内文件为准）
+- v4 包检查（含本文件）：32 文件 / 368,360 字节 / sha256 `a5b47ea2169a01344b92f9ec17dd60b07e8e954d36418efb8572f8085eb2ecf6` / **PASS**
 
 ## 回归定位（V4-FIX-001）
 
