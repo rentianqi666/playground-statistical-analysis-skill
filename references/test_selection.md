@@ -80,13 +80,21 @@ Shapiro-Wilk（每组）
 
 两个层次的校正值都保留；报告里注明用的是哪一个（`p_adjusted` 取全局 Holm）。
 
-## 7. 主检验唯一化
+## 7. 主检验规范轨与顶层 legacy 口径
 
-`primary_result` 是唯一事实源：`test / statistic_name / statistic / df / p_raw /
-p_adjusted / estimand / effect_size{name,value,ci95} / selection_reason`。
-`p_value`、`effect_size`、`ci_lower/ci_upper`、`conclusion`、`inference.csv`、
-`report.md`、`audit_report.json` 全部由它派生，**不再用 `or` 在多个检验间猜**；
-`p = 0.0` 是合法值（用 `is not None` 判断）。
+`primary_result` 是**主检验规范轨**的唯一事实源：`test / statistic_name / statistic / df /
+p_raw / p_adjusted / estimand / effect_size{name,value,ci95} / selection_reason`。
+`p_value_primary`、`effect_size_primary`、`test_primary`、`conclusion_primary`、
+`inference.csv`、`report.md`、`audit_report.json` 由它派生；`p = 0.0` 是合法值
+（用 `is not None` 判断）。
+
+`result.json` 顶层 `p_value / effect_size / effect_size_name / ci_lower / ci_upper / test /
+conclusion` 是**完整 legacy 兼容口径**：七个字段来自**同一个 legacy 检验**（v1 选择顺序：
+Welch t / Student t → one-way ANOVA → Kruskal-Wallis → Welch ANOVA），同时写入
+`legacy_result`，`headline_mode` 标注 `legacy_compat`。不得出现“test 写 Welch ANOVA、
+p 取 ANOVA”的混搭；主检验与顶层口径两套都完整、可对照，**报告正文只用 primary_result**。
+仅在纯相关任务中 Pearson 才成为顶层结果（`headline_mode=correlation`）；配对等没有 legacy
+对应项时顶层取主检验口径（`headline_mode=primary`）。
 
 ## 8. 常见误用与替代
 

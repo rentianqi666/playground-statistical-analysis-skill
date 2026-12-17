@@ -1,8 +1,8 @@
 # TEST_MATRIX — 本地测试矩阵
 
-运行：`python scripts/selftest.py`（43 项，全部为合成/脱敏数据，不接触正式案例）
+运行：`python scripts/selftest.py`（58 项，全部为合成/脱敏数据，不接触正式案例）
 与 `python scripts/baseline_compare.py ... --repeats 3`。
-最近一次结果：**43/43 通过**（2026-12-16，Python 3.12 / numpy 2.3 / pandas 3.0 / scipy 1.18）。
+最近一次结果：**58/58 通过**（2026-12-17，Python 3.12 / numpy 2.3 / pandas 3.0 / scipy 1.18）。
 
 | 类别 | 夹具/场景 | 期望行为 | 对应检查 |
 |-|-|-|-|
@@ -34,8 +34,26 @@
 | 状态拆分 | 契约要求一个不存在的字段 | `analysis_status=complete`、`contract_status=partial` | status separation |
 | 数值类别默认 | task.md 点名 `class_id`，零参数 | `group_like_used=['class_id']`，默认做主检验（按 class 分组） | numeric class default |
 | 无静默回退 | 每组常数（全组零方差）但相关可算 | 顶层 `test/p_value` 为空；`p_value_legacy` 仍可对照 | no silent Pearson fallback |
-| 双轨字段 | MW 主检验 | `p_value==p_value_primary`；`p_value_legacy==Welch p` | dual track |
+| 双轨口径 | MW 主检验 | 顶层 legacy = Welch p/test 且与 `legacy_result` 一致；`p_value_primary==MW p`、`test_primary` 为 MW；`headline_mode=legacy_compat` | dual track |
 | 对照 | 合成 3 组示例 | 基线 0/10、Skill 10/10；3 次结果哈希一致 | `baseline_compare.py --repeats 3` |
+
+### v4 新增/变化的检查（2026-12-17）
+
+| 类别 | 夹具/场景 | 期望行为 | 对应检查 |
+|-|-|-|-|
+| 顶层 legacy 同源 | 2 组 MW 主检验 | 顶层 Welch p/test + `legacy_result` 完整；primary 轨仍是 MW | dual track / legacy_result complete |
+| 主检验轨 | 2 组 Student 主检验 | `test_primary`/`p_value_primary` 为 Student；顶层为 legacy Welch | Student primary track |
+| 顶层图选择 | 组间比较 + 相关列 | 不出现 scatter；每图有 purpose/selection_reason | group comparison no scatter / figure purpose |
+| 相关任务 | 仅两数值列 | 保留 scatter，purpose=association；顶层 Pearson | correlation-only keeps scatter |
+| 契约原字段落地 | task.md 要求 effect_name、sample_size | 顶层真的出现这两个字段；emitted_from_alias 记录 | required contract fields materialised |
+| 独立契约文档 | output_contract.json（properties 可选、required 必填） | 自动发现并按 required/properties 处理；effect_name 落地 | standalone output_contract discovered |
+| 状态 | 没有任何契约 | `contract_status=unknown`、`delivery_status=complete`、analysis complete | no contract => unknown |
+| 默认/显式等价 | task.md 点名 class_id | 默认与 `--group class_id` 同一 group/outcome/test/p | default/explicit grouping converge |
+| 参数来源 | 同上 | group_source = task.md / explicit；parameter_sources 记录 | group source recorded |
+| 显式分组排除 | `--group class_id` 无 target | 比较其它数值结局，不把组列当 outcome | explicit group excluded |
+| 主/legacy 元数据 | 两组数据 | 两套对象都含 sample_size/outcome/group/conclusion/ci_status | primary/legacy metadata |
+| 契约多候选 | 同目录两份 output_contract | 使用优先级最高的第一份、报告冲突、不混入额外 required | multiple output_contract candidates |
+| 自检隔离 | 任意调用 cwd | 每个 case 使用独立 cwd，不读取外部 case/task/contract | 隔离运行 58/58 |
 
 ## 手动/补充验证
 

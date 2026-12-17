@@ -1,9 +1,10 @@
 # 最小调用示例（示例数据，非正式案例）
 
 > 本节数字全部来自**合成示例** `examples/example_input.csv`，用于说明接口与输出形态，
-> **不是**任何正式案例的结果，也不冒充正式结果。版本：v3（2026-12-16）。
-> v3 的数值与本示例相同；新增字段（`p_value_primary`/`*_legacy`、`contract_status`、
-> `contract.mapped/optional_fields`）不改变统计结果。
+> **不是**任何正式案例的结果，也不冒充正式结果。版本：v4（2026-12-17）。
+> v4 的统计数值不因口径调整改变：主检验仍是 Kruskal-Wallis；顶层 `p_value/effect_size/
+> test/conclusion` 改为**同一 legacy 检验**（本示例为 one-way ANOVA）的完整兼容口径，
+> 统计主检验在 `primary_result` / `conclusion_primary` / `*_primary`；两套不混读。
 
 ## 运行
 
@@ -51,7 +52,7 @@ python scripts/analyze.py \
 | Shapiro-Wilk（placebo） | p = 0.983，不拒绝正态 |
 | Levene（center=median） | p = 0.585，方差齐 |
 
-## 主结果（由 `primary_result` 统一派生）
+## 主结果（`primary_result` 主检验规范轨）
 
 | 指标 | 值 |
 |-|-|
@@ -61,18 +62,27 @@ python scripts/analyze.py \
 | 对照参数结果 | one-way ANOVA F = 7.107，p = 0.00331；η² = 0.3449 [0.1753, 0.9199]；ω² = 0.2893 |
 | 事后（MW + Holm） | control–treatment 0.00605；control–placebo 0.01564；treatment–placebo 0.000367 |
 | 全局 Holm | 本案例全局族 3 个检验（2 个组间比较 + 1 个相关），见 `inference.global_holm` |
-| 图 | 4 张：箱线图+点、QQ、散点、直方图 |
+| 图 | 3 张：箱线图+点、QQ、直方图（组间比较不再机械加相关性散点） |
 
-一句话结论（`result.json > conclusion`，注意 p 是 Kruskal-Wallis 的 p，不再是 ANOVA 的 p）：
+主检验一句话结论（`result.json > conclusion_primary`；报告正文使用这一口径）：
 
 > 在 α=0.05 下具有统计学意义：H = 18.2434，p = 0.000109267，epsilon squared = 0.601609，
 > 95% CI [0.286122, 0.882741]（Kruskal-Wallis 检验的是多组秩分布差异）；事后两两比较（Holm）
 > 仍显著的对：[control–treatment, control–placebo, treatment–placebo]。
 > 统计显著不等于实际重要，需结合效应量区间与学科阈值判断。
 
-> v2 修复说明：v1 中主检验写 Kruskal-Wallis，但别名与结论句取了 ANOVA 的 p（0.0033）；
-> v2 建立 `primary_result` 唯一事实源后二者一致（p=1.0927e-04），QA 的
-> `alias_p_matches_primary_result` 为 true。
+### 顶层 legacy 兼容口径（`result.json > legacy_result`，用于与旧字段读取方对照）
+
+| 项目 | 值 |
+|-|-|
+| 检验 | one-way ANOVA（normal in all groups, equal variances）+ Tukey HSD |
+| p | 0.0033132（ANOVA p；不是主检验 Kruskal 的 p） |
+| 效应量 | eta squared = 0.344889，95% CI [0.175285, 0.919911] |
+| 一句话结论 | `result.json > conclusion`（由同一 legacy 检验生成） |
+
+> v4 的顶层 `test` 与 `p_value` 都来自同一 legacy 检验（不再出现“test 写 Kruskal/ Welch、
+> p 取 ANOVA”的混搭）；主检验规范记录在 `primary_result`。官方 output_contract / 白板不可见时，
+> 两套口径都完整保留，标签清楚（`headline_mode=legacy_compat`）。
 
 ## 基线对照（同一数据、同一问题；3 次重复）
 
@@ -91,6 +101,6 @@ python scripts/analyze.py \
 ## 复现
 
 ```bash
-python scripts/selftest.py                 # 43/43
+python scripts/selftest.py                 # 58/58
 python scripts/analyze.py ... --seed 20260101   # 两次运行除时间戳外逐字节一致
 ```

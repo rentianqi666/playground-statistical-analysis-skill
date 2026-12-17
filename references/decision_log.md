@@ -34,6 +34,15 @@
 | D-28 | 主检验不可计算时顶层 p/test 留空；禁止静默回退 Pearson（只有纯相关任务才让相关作顶层结果） | 相关性不是组间/配对问题的答案 | 任务要求与顶层 `test` 不再错配 |
 | D-29 | 数值类别分组只在 task.md 点名该列时默认生效（`group_like_used`）；显式 `--group` 最高优先；修复被 outcome 过滤的 bug | 不能仅凭 dtype/唯一值猜角色 | Wine-like 默认路径可复现按 class 分组；无关数值编码列不被误用 |
 | D-30 | 显式参数优先、自动发现只做兜底；找不到时报错并列出搜索位置 | 降低 Agent 选择不同运行路径的概率 | 输入来源写入 `sources.input_discovery` |
+| D-31 | 顶层 `test/p_value/effect/CI/conclusion` 收归**同一个 legacy 检验**（v1 选择顺序），`legacy_result` 完整保留；`primary_result`/`*_primary` 保留统计主检验 | 第三轮意见冲突后的裁决：v1 实证最高、豆包 v2/GPT v3 建议顶层回 v1；同时修掉 v1 顶层 test 与 p 来自不同检验的语义错配。两轨都完整自洽 | 顶层读取旧口径的人得到同一检验；科学解释读 `primary_result`；三版均可对照 |
+| D-32 | 组间比较不再机械加相关散点；相关/配对保留散点；每图记录 `purpose` 与 `selection_reason` | 图表必须服务当前研究问题（两份评审一致同意删除无依据散点） | 组间图集回到 v1；相关任务仍能展示关联 |
+| D-33 | 自动发现并解析独立 `output_contract*` 文档；`required` 必填、`properties` 可选；别名命中的必填字段把**原始名字**真正落地；无契约 `contract_status=unknown` | 题面运行时契约要求 result.json 含全部原始字段；自己猜字段名不等于满足；拿不到契约也不能谎报 complete | `contract.emitted_from_alias` 可核查；H5 缺口缩小 |
+| D-34 | 状态拆分：`analysis_status`/`contract_status`/`delivery_status`；契约未知不自动降级分析/交付 | 三种状态语义不同，不能混为一谈 | 各输出路径统一计算与写入；schema/文档一致 |
+| D-35 | 记录 `analysis.parameter_sources` 与 `comparison.group_source`；显式 `--group` 会从默认 outcome 排除；默认与显式运行收敛 | 任务语义不应因是否显式传参而漂移；显式参数不可被自动推断覆盖 | Wine-like 默认与显式均为同组/同结局/同检验 |
+| D-36 | legacy 轨道始终记录 v1 选择（含 Pearson 回退）供对照，但只有“未尝试组间/配对分析”的纯相关任务或显式允许时，才把 Pearson 提升为顶层 | 保留 v1 对照价值，同时禁止失败的主分析静默变成 Pearson | `p_value_legacy` 可见、`qa.no_silent_correlation_fallback` 可查 |
+| D-37 | 自检每个 case 使用独立 cwd（并在结束后恢复），不再继承调用者目录；隔离后从工作区根重跑 58/58 通过 | 曾因 cwd 自动发现污染从 58/58 回归到 25/55；必须保证测试入口本身不被外部 `case.json/task.md/output_contract*` 干扰 | 从任意 cwd 运行 selftest 结果稳定；失败不再依赖调用目录 |
+| D-38 | 多个 output_contract 候选文件时按固定优先级取第一个，并在 limitations/human_confirmation 报告冲突；其余候选写入 `sources.contract_document.candidate_files`，不静默合并 | 自动发现必须有确定性范围与冲突策略；错误合并契约比不发现更危险 | 两候选夹具测试：不把额外字段并入 required，并出现 conflict 记录 |
+| D-39 | primary_result 与 legacy_result 都补 sample_size/outcome/group/conclusion/ci_status；CI 未计算时明确 `not_computed` | 两套口径都要完整、可读；避免把缺失 CI 当成默认值 | 元数据测试；报告与 result.json 一致 |
 
 > 版本记录：v1（2026-12-14，attempt 161712，75.33 分）→ v2（2026-12-15）：
 > 修复主检验/别名错配与 p=0 丢失；默认发现 `/input/case.json`、`task.md`；契约解析扩到
@@ -43,3 +52,8 @@
 > → v3（2026-12-16）：契约必填/可选拆分 + 别名映射 + 状态拆分；双轨字段；
 > 禁止静默回退 Pearson；数值类别分组按任务点名并修复过滤 bug；显式参数优先；
 > 自检 43 项；v1/v2/v3 三版对照。
+> → v4（2026-12-17，attempt 待补）：第三轮两方意见冲突后采用“兼容性收敛 + 自洽 legacy 顶层”：
+> 顶层同一 legacy 检验 + 完整 legacy_result（headline_mode 标注）；主检验规范轨保留；
+> 删除组间机械散点；独立 output_contract 发现与原始必填字段落地；状态三元拆分与参数来源；
+> 默认/显式分组等价；自检 58 项；v1/v3/v4 对照。
+> → v4 修订（2026-12-17，回归定位后）：自检改为每 case 独立 cwd（25/55 回归根因＝cwd 自动发现污染，隔离后 58/58）；多契约候选固定优先级并报告冲突；primary/legacy 元数据补齐（n/分组/结局/结论/CI 状态）。

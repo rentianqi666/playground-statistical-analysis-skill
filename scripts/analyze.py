@@ -52,6 +52,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="significance level used for normality/variance checks and conclusions")
     parser.add_argument("--contract-fields", default=None,
                         help="comma-separated extra required fields for result.json")
+    parser.add_argument("--contract-file", default=None,
+                        help="explicit standalone output-contract document (.json/.md/.txt/.yaml)")
     parser.add_argument("--missing-codes", default=None,
                         help="comma-separated extra missing/sentinel tokens (in addition to those in case.json)")
     parser.add_argument("--max-figures", type=int, default=6)
@@ -93,13 +95,47 @@ def main(argv: list[str]) -> int:
     case = io_data.parse_case_json(args.case_json)
     task_text = util.read_text(args.task_md) if (args.task_md and os.path.isfile(args.task_md)) else None
     contract = io_data.parse_task_md(task_text)
+    contract_roots: list[str] = []
+    if args.case_json:
+        contract_roots.append(os.path.dirname(os.path.abspath(args.case_json)))
+    if args.task_md:
+        contract_roots.append(os.path.dirname(os.path.abspath(args.task_md)))
+    contract_roots.extend(["/input", os.path.join("/app", "work"), os.getcwd()])
+    if args.contract_file:
+        contract_files = [os.path.abspath(args.contract_file)] if os.path.isfile(args.contract_file) else []
+        if not contract_files:
+            log.warn(f"explicit --contract-file not found: {args.contract_file}")
+    else:
+        contract_files = io_data.discover_contract_files(contract_roots, case)
+    contract_conflict_note: str | None = None
+    if len(contract_files) > 1:
+        contract_conflict_note = (
+            "发现多个 output_contract 候选文件：" + "；".join(contract_files) +
+            "；已按固定优先级（case/task 目录 → /input → /app/work → 当前目录）使用第一个 "
+            + contract_files[0] + "，其余仅记录不合并，请确认是否应改用其它文件。"
+        )
+        log.warn(contract_conflict_note)
+    contract_doc: dict[str, Any] = {"required_fields": [], "optional_fields": [],
+                                    "source_kind": None, "notes": []}
+    if contract_files:
+        contract_doc = io_data.parse_contract_document(util.read_text(contract_files[0]))
+        contract_doc["candidate_files"] = contract_files
+        if contract_conflict_note:
+            contract_doc["notes"] = list(contract_doc.get("notes") or []) + [contract_conflict_note]
+        input_discovery["contract_files"] = contract_files
+        log.info(f"output_contract file found: {contract_files[0]} "
+                 f"({contract_doc.get('source_kind')}) required={contract_doc.get('required_fields', [])[:20]}")
+    else:
+        input_discovery["contract_files"] = []
     extra_fields = [f.strip() for f in (args.contract_fields or "").split(",") if f.strip()]
     required_fields = list(dict.fromkeys(
-        list(case.get("contract_fields") or []) + contract["required_fields"] + extra_fields
+        list(case.get("contract_fields") or []) + contract["required_fields"]
+        + list(contract_doc.get("required_fields") or []) + extra_fields
     ))
     optional_fields = list(dict.fromkeys(
         [f for f in (case.get("contract_optional_fields") or []) if f not in required_fields] +
-        [f for f in (contract.get("optional_fields") or []) if f not in required_fields]
+        [f for f in (contract.get("optional_fields") or []) if f not in required_fields] +
+        [f for f in (contract_doc.get("optional_fields") or []) if f not in required_fields]
     ))
     missing_codes: Any = case.get("missing_codes")
     cli_missing_codes = [t.strip() for t in (args.missing_codes or "").split(",") if t.strip()]
@@ -113,6 +149,7 @@ def main(argv: list[str]) -> int:
 
     log.info(f"case.json found={case['found']} path={args.case_json} case_id={case['case_id']}")
     log.info(f"task.md found={bool(task_text)} path={args.task_md}")
+    log.info(f"contract documents: {contract_files}")
     log.info(f"contract required={required_fields[:20]} optional={optional_fields[:20]}")
     log.info(f"output dir: {out_dir}")
     log.info(f"seed={args.seed} alpha={args.alpha} missing_codes={missing_codes}")
@@ -262,20 +299,39 @@ def main(argv: list[str]) -> int:
     group_like_in_task = [c for c in group_like_numeric if task_text and _column_mentioned(c)]
     if group_like_in_task:
         log.info(f"numeric-coded grouping columns named in task.md: {group_like_in_task}")
-    if args.group and args.group in frame.columns:
-        group_columns = [args.group]
+    explicit_group = args.group if args.group and args.group in frame.columns else None
+    if explicit_group:
+        group_columns = [explicit_group]
+        group_source = "explicit"
     else:
         group_columns = [c for c in categorical_columns] + [c for c in group_like_in_task]
+        if group_like_in_task and categorical_columns:
+            group_source = "task.md+inferred_categorical"
+        elif group_like_in_task:
+            group_source = "task.md"
+        elif categorical_columns:
+            group_source = "inferred_categorical"
+        else:
+            group_source = "none"
     if args.target and args.target in frame.columns:
         outcome_columns = [args.target]
+        target_source = "explicit"
     else:
         skip_as_outcome = set(id_like) | set(group_like_in_task)
+        if explicit_group:
+            skip_as_outcome.add(explicit_group)
         outcome_columns = [c for c in numeric_columns if c not in skip_as_outcome]
+        target_source = "inferred_numeric"
     group_columns = [c for c in group_columns if c not in outcome_columns and c in frame.columns]
 
     limitations: list[str] = []
     human_confirmation: list[str] = []
     uncertainty: dict[str, Any] = {}
+    if contract_conflict_note:
+        limitations.append(contract_conflict_note)
+        human_confirmation.append(
+            "确认多个 output_contract 候选文件应以哪一个为准：" + "；".join(contract_files)
+        )
     if auto_split_note:
         limitations.append(auto_split_note)
         human_confirmation.append("确认是否需要按真实实验分组（而非中位数/三分位构造）重新分析")
@@ -368,6 +424,11 @@ def main(argv: list[str]) -> int:
             comparison["outcome"] = outcome
             comparison["group"] = group
             comparison["n_analyzed"] = int(len(subset))
+            comparison["group_source"] = (
+                "explicit" if explicit_group and group == explicit_group
+                else ("task.md" if group in group_like_in_task else "inferred_categorical")
+            )
+            comparison["target_source"] = target_source
             comparisons.append(comparison)
             analysis_rows.append({"outcome": outcome, "group": group, "result": comparison})
 
@@ -536,6 +597,7 @@ def main(argv: list[str]) -> int:
             "selection_rule": "paired (explicit --paired) first; else explicit --target/--group; "
                               "else the comparison with the largest complete-case n",
             "paired": paired_mode,
+            "parameter_sources": {"group": group_source, "target": target_source},
         },
         "data": {
             "source": {
@@ -623,6 +685,14 @@ def main(argv: list[str]) -> int:
             "data_sha256": util.sha256_file(data_path),
             "task_contract_excerpt": contract.get("contract_excerpt"),
             "contract_sources": contract.get("contract_sources"),
+            "contract_files": contract_files,
+            "contract_document": {
+                "source_kind": contract_doc.get("source_kind"),
+                "required_fields": contract_doc.get("required_fields"),
+                "optional_fields": contract_doc.get("optional_fields"),
+                "candidate_files": contract_doc.get("candidate_files"),
+                "notes": contract_doc.get("notes"),
+            },
             "input_discovery": input_discovery,
             "missing_codes_used": missing_codes,
             "dictionary_entries": case["dictionary_text"][:20],
@@ -648,6 +718,20 @@ def main(argv: list[str]) -> int:
                        allow_correlation_fallback=not comparison_attempted)
     result.update(aliases)
     result["results_by_test"] = _results_by_test(primary)
+    if primary_canonical and primary_canonical.get("p_raw") is not None:
+        n_primary = first_none((primary or {}).get("n_analyzed"), (primary or {}).get("n_pairs"))
+        primary_canonical.setdefault("sample_size", n_primary)
+        primary_canonical.setdefault("outcome", (primary or {}).get("outcome"))
+        primary_canonical.setdefault("group", (primary or {}).get("group"))
+        primary_canonical.setdefault("conclusion", aliases.get("conclusion_primary"))
+        ci_obj = primary_canonical.get("ci95") or (primary_canonical.get("effect_size") or {}).get("ci95")
+        primary_canonical.setdefault("ci_status", "computed" if ci_obj is not None else "not_computed")
+    result["analysis"]["headline_mode"] = aliases.get("headline_mode")
+    result["analysis"]["headline_note"] = (
+        "top-level p_value/effect_size/test/conclusion are a complete legacy-compatibility "
+        "headline (v1 order); the statistically selected primary analysis is in "
+        "primary_result and the *_primary fields; legacy_result repeats the headline source."
+    )
 
     # ---------- figures ----------
     figure_index = {"count": 0, "index": "figures/index.json", "figures": []}
@@ -658,30 +742,42 @@ def main(argv: list[str]) -> int:
                 box = figures.group_boxplot(frame, primary["outcome"], primary["group"],
                                             units.get(primary["outcome"]), out_dir)
                 if box:
+                    box["purpose"] = "group_comparison"
+                    box["selection_reason"] = "primary analysis compares groups; show the distribution per group"
                     rendered.append(box)
                 qq = figures.qq_plot(frame, primary["outcome"], primary["group"], out_dir)
                 if qq:
+                    qq["purpose"] = "assumption_check"
+                    qq["selection_reason"] = "normality assumption of the primary group comparison"
                     rendered.append(qq)
             if paired_mode and primary is not None:
                 scatter = figures.scatter_pair(frame, primary["outcome"], primary.get("paired_with"),
                                                units.get(primary["outcome"]), out_dir,
                                                pair_col=primary.get("pair_col"))
                 if scatter:
+                    scatter["purpose"] = "paired_association"
+                    scatter["selection_reason"] = "paired design; show the paired observations"
                     rendered.append(scatter)
-            elif correlations:
+            elif correlations and (primary is None or not primary.get("group")):
                 top = max(correlations,
                           key=lambda item: abs(item["result"].get("pearson_r") or 0.0))
                 scatter = figures.scatter_pair(frame, top["x"], top["y"], units.get(top["x"]), out_dir)
                 if scatter:
+                    scatter["purpose"] = "association"
+                    scatter["selection_reason"] = "correlation is the primary/only inferential analysis"
                     rendered.append(scatter)
             if numeric_columns:
                 hist_target = primary["outcome"] if primary else numeric_columns[0]
                 hist = figures.histogram(frame, hist_target, units.get(hist_target), out_dir)
                 if hist:
+                    hist["purpose"] = "distribution"
+                    hist["selection_reason"] = "describe the distribution of the primary variable"
                     rendered.append(hist)
             if len(numeric_columns) >= 3:
                 heat = figures.correlation_heatmap(frame, numeric_columns[:12], out_dir)
                 if heat:
+                    heat["purpose"] = "correlation_overview"
+                    heat["selection_reason"] = "overview of bivariate associations among numeric variables"
                     rendered.append(heat)
             rendered = rendered[: max(0, args.max_figures)]
             figure_index = figures.finalize(rendered, out_dir)
@@ -697,9 +793,22 @@ def main(argv: list[str]) -> int:
     # mismatch must not make an otherwise valid analysis look "partial" (and it must not be
     # hidden either - it is recorded in contract.missing / limitations).
     contract_report = result_mod.contract_check(result, required_fields, optional_fields)
+    # The runtime contract requires the ORIGINAL output_contract field names to be present.
+    # If a required field was matched only through a semantic alias, materialise that
+    # original field at the top level (the value comes from the same source field).
+    emitted_fields: list[str] = []
+    for entry in contract_report.get("present") or []:
+        field = entry.get("field")
+        if (entry.get("match") in {"alias", "normalized"} and entry.get("value_present")
+                and isinstance(field, str) and field not in result):
+            result[field] = entry.get("value")
+            emitted_fields.append(field)
+    if emitted_fields:
+        contract_report["emitted_from_alias"] = emitted_fields
     result["contract"] = contract_report
     if not required_fields:
-        result["contract_status"] = "not_checked"
+        # No machine-readable contract was supplied: do not pretend it is complete.
+        result["contract_status"] = "unknown"
     elif contract_report["missing"] or contract_report.get("type_issues"):
         result["contract_status"] = "partial"
     else:
@@ -713,6 +822,10 @@ def main(argv: list[str]) -> int:
         )
     result["analysis_status"] = status
     result["status"] = status
+    result["delivery_status"] = (
+        "failed" if status == "failed"
+        else ("partial" if status == "partial" or result["contract_status"] == "partial" else "complete")
+    )
 
     # ---------- QA ----------
     result["qa"] = _qa_checks(result, primary, primary_canonical, frame_raw, frame, args.alpha,
@@ -721,15 +834,19 @@ def main(argv: list[str]) -> int:
         "inputs": {
             "case_json": args.case_json,
             "task_md": args.task_md,
+            "contract_files": contract_files,
             "data_file": data_path,
             "data_sha256": util.sha256_file(data_path),
         },
         "contract": result["contract"],
         "primary_result": primary_canonical,
+        "legacy_result": result.get("legacy_result"),
+        "headline_mode": result.get("headline_mode"),
         "qa": result["qa"],
         "status": result["status"],
         "analysis_status": result["analysis_status"],
         "contract_status": result["contract_status"],
+        "delivery_status": result["delivery_status"],
         "limitations": limitations,
         "reproduce": {
             "command": f"python scripts/analyze.py --input {data_path} "
@@ -784,18 +901,46 @@ def _has_p(comparison: dict[str, Any]) -> bool:
 def _aliases(result: dict[str, Any], primary: dict[str, Any] | None,
              canonical: dict[str, Any], alpha: float = 0.05,
              allow_correlation_fallback: bool = True) -> dict[str, Any]:
-    """Top-level fields are always the PRIMARY test's values (consistent with primary_result).
+    """Two complete, internally consistent tracks:
 
-    v1's old selection order is kept separately as *_legacy for compatibility/comparison only.
-    Pearson correlation becomes the top-level result only when no group/paired analysis was
-    attempted at all (pure descriptive/correlation case) - it never silently replaces a
-    requested but uncomputable group/paired test.
+    * top-level p_value/effect_size/test/ci/conclusion = the legacy-compatibility headline
+      (v1 selection order). All five fields come from the SAME selected legacy test;
+    * primary_result / *_primary = the statistically selected primary analysis;
+    * legacy_result / *_legacy = the complete legacy headline object;
+    * Pearson correlation is used only when NO group/paired analysis was attempted
+      (pure descriptive/correlation case).
     """
     descriptive = result["descriptive"]["numeric"]
     first = next(iter(descriptive.values()), {}) if descriptive else {}
     n_value = first_none((primary or {}).get("n_analyzed"), (primary or {}).get("n_pairs"))
     correlations = result["inference"].get("correlations") or []
-    legacy = _legacy_fields(primary, correlations)
+    legacy = _legacy_fields(primary, correlations, allow_correlation_fallback)
+    legacy_conclusion = _legacy_conclusion(legacy, alpha) if legacy.get("p_value") is not None else None
+    legacy["conclusion"] = legacy_conclusion
+    legacy_sample = n_value
+    if legacy.get("source") == "correlation" and correlations:
+        legacy_sample = correlations[0]["result"].get("n", n_value)
+    legacy_payload = None
+    if legacy.get("p_value") is not None:
+        legacy_payload = {
+            "test": legacy.get("test"),
+            "p_raw": legacy.get("p_value"),
+            "effect_size": {"name": legacy.get("effect_size_name"),
+                            "value": legacy.get("effect_size"),
+                            "ci95": [legacy.get("ci_lower"), legacy.get("ci_upper")]},
+            "ci95": [legacy.get("ci_lower"), legacy.get("ci_upper")],
+            "ci_status": ("computed" if (legacy.get("ci_lower") is not None
+                                         or legacy.get("ci_upper") is not None) else "not_computed"),
+            "sample_size": legacy_sample,
+            "outcome": (primary or {}).get("outcome"),
+            "group": (primary or {}).get("group"),
+            "conclusion": legacy_conclusion,
+            "source": legacy.get("source"),
+            "selection_rule": "v1 compatibility order: Welch t / Student t -> one-way ANOVA -> "
+                              "Kruskal-Wallis -> Welch ANOVA; Pearson only if no primary analysis "
+                              "was attempted",
+            "note": "legacy compatibility headline; primary_result is the statistically selected analysis",
+        }
     aliases: dict[str, Any] = {
         "n": n_value if n_value is not None else first.get("n"),
         "mean": first.get("mean"),
@@ -820,25 +965,35 @@ def _aliases(result: dict[str, Any], primary: dict[str, Any] | None,
         "ci_lower_legacy": legacy["ci_lower"],
         "ci_upper_legacy": legacy["ci_upper"],
         "test_legacy": legacy["test"],
+        "headline_mode": None,
+        "legacy_result": legacy_payload,
+        "conclusion_primary": None,
+        "conclusion_legacy": legacy_conclusion,
     }
     if canonical and canonical.get("p_raw") is not None:
         effect = canonical.get("effect_size") or {}
         ci = canonical.get("ci95") or [None, None]
         aliases.update({
-            "p_value": canonical.get("p_raw"),  # 0.0 is a valid p value and is preserved
             "p_value_primary": canonical.get("p_raw"),
-            "effect_size": effect.get("value"),
-            "effect_size_name": effect.get("name"),
             "effect_size_primary": effect.get("value"),
             "effect_name_primary": effect.get("name"),
-            "ci_lower": ci[0] if len(ci) == 2 else None,
-            "ci_upper": ci[1] if len(ci) == 2 else None,
-            "test": canonical.get("test"),
             "test_primary": canonical.get("test"),
-            "conclusion": _one_sentence(primary, canonical, alpha),
+            "conclusion_primary": _one_sentence(primary, canonical, alpha),
         })
+        if legacy.get("p_value") is None:
+            aliases.update({
+                "p_value": canonical.get("p_raw"),
+                "effect_size": effect.get("value"),
+                "effect_size_name": effect.get("name"),
+                "ci_lower": ci[0] if len(ci) == 2 else None,
+                "ci_upper": ci[1] if len(ci) == 2 else None,
+                "test": canonical.get("test"),
+                "conclusion": aliases.get("conclusion_primary"),
+                "headline_mode": "primary",
+            })
     elif allow_correlation_fallback and correlations:
         best = correlations[0]["result"]
+        ci = best.get("pearson_ci95") or [None, None]
         aliases.update({
             "test": "Pearson correlation",
             "test_primary": "Pearson correlation",
@@ -848,38 +1003,89 @@ def _aliases(result: dict[str, Any], primary: dict[str, Any] | None,
             "effect_size_primary": best.get("pearson_r"),
             "effect_size_name": "Pearson r",
             "effect_name_primary": "Pearson r",
+            "ci_lower": ci[0],
+            "ci_upper": ci[1],
+            "conclusion": legacy_conclusion,
+            "conclusion_primary": legacy_conclusion,
         })
-        ci = best.get("pearson_ci95") or [None, None]
-        aliases["ci_lower"], aliases["ci_upper"] = ci[0], ci[1]
+    # Top-level headline = complete legacy test (consistent test/p/effect/CI/conclusion),
+    # except that the v1 Pearson fallback is promoted only when no primary analysis was
+    # attempted (pure correlation case).
+    legacy_source = legacy.get("source")
+    can_promote_legacy = (
+        legacy.get("p_value") is not None
+        and (legacy_source != "correlation" or allow_correlation_fallback)
+    )
+    if can_promote_legacy:
+        aliases.update({
+            "p_value": legacy.get("p_value"),
+            "effect_size": legacy.get("effect_size"),
+            "effect_size_name": legacy.get("effect_size_name"),
+            "ci_lower": legacy.get("ci_lower"),
+            "ci_upper": legacy.get("ci_upper"),
+            "test": legacy.get("test"),
+            "conclusion": legacy_conclusion,
+            "headline_mode": "correlation" if legacy.get("source") == "correlation" else "legacy_compat",
+        })
+    elif canonical and canonical.get("p_raw") is not None and aliases.get("p_value") is None:
+        effect = canonical.get("effect_size") or {}
+        ci = canonical.get("ci95") or [None, None]
+        aliases.update({
+            "p_value": canonical.get("p_raw"),
+            "effect_size": effect.get("value"),
+            "effect_size_name": effect.get("name"),
+            "ci_lower": ci[0] if len(ci) == 2 else None,
+            "ci_upper": ci[1] if len(ci) == 2 else None,
+            "test": canonical.get("test"),
+            "conclusion": aliases.get("conclusion_primary"),
+            "headline_mode": "primary",
+        })
+    elif aliases.get("test_primary") == "Pearson correlation":
+        aliases["headline_mode"] = "correlation"
     return aliases
 
 
 def _legacy_fields(primary: dict[str, Any] | None,
-                   correlations: list[dict[str, Any]]) -> dict[str, Any]:
+                   correlations: list[dict[str, Any]],
+                   allow_corr_fallback: bool = True) -> dict[str, Any]:
     """v1 top-level selection (Welch -> Student -> ANOVA -> Kruskal -> Welch ANOVA, then
-    Pearson fallback). Compatibility/comparison track only."""
+    Pearson fallback). Every value comes from one selected test; promotion to the
+    top-level headline is decided by _aliases()."""
     out: dict[str, Any] = {"p_value": None, "effect_size": None, "effect_size_name": None,
-                           "ci_lower": None, "ci_upper": None, "test": None}
+                           "ci_lower": None, "ci_upper": None, "test": None, "source": None}
     if primary:
-        ttest = primary.get("ttest_welch") or primary.get("ttest_student") or {}
-        out["p_value"] = first_none(
-            ttest.get("p"),
-            (primary.get("anova") or {}).get("p"),
-            (primary.get("kruskal_wallis") or {}).get("p"),
-            (primary.get("welch_anova") or {}).get("p"),
-        )
-        effect = primary.get("effect_size") or {}
-        if effect.get("value") is not None:
-            out["effect_size"] = effect.get("value")
-            out["effect_size_name"] = effect.get("name")
-            ci = effect.get("ci95") or [None, None]
-            out["ci_lower"], out["ci_upper"] = ci[0], ci[1]
-        elif primary.get("eta_squared") is not None:
-            out["effect_size"] = primary.get("eta_squared")
-            out["effect_size_name"] = "eta squared (share of variance explained by group)"
-            ci = primary.get("eta_squared_ci95") or [None, None]
-            out["ci_lower"], out["ci_upper"] = ci[0], ci[1]
-        out["test"] = primary.get("primary_test")
+        candidates = [
+            ("ttest_welch", primary.get("ttest_welch") or {},
+             _legacy_test_label(primary, "ttest_welch")),
+            ("ttest_student", primary.get("ttest_student") or {},
+             _legacy_test_label(primary, "ttest_student")),
+            ("anova", primary.get("anova") or {}, _legacy_test_label(primary, "anova")),
+            ("kruskal_wallis", primary.get("kruskal_wallis") or {},
+             _legacy_test_label(primary, "kruskal_wallis")),
+            ("welch_anova", primary.get("welch_anova") or {},
+             _legacy_test_label(primary, "welch_anova")),
+        ]
+        for source, node, label in candidates:
+            if isinstance(node, dict) and node.get("p") is not None:
+                out["p_value"] = node.get("p")
+                out["test"] = label
+                out["source"] = source
+                break
+        if out["p_value"] is not None:
+            effect = primary.get("effect_size") or {}
+            if effect.get("value") is not None:
+                out["effect_size"] = effect.get("value")
+                out["effect_size_name"] = effect.get("name")
+                ci = effect.get("ci95") or [None, None]
+                out["ci_lower"], out["ci_upper"] = ci[0], ci[1]
+            elif primary.get("eta_squared") is not None:
+                out["effect_size"] = primary.get("eta_squared")
+                out["effect_size_name"] = "eta squared (share of variance explained by group)"
+                ci = primary.get("eta_squared_ci95") or [None, None]
+                out["ci_lower"], out["ci_upper"] = ci[0], ci[1]
+    # The legacy track always records what the v1 selection would have produced (including
+    # its Pearson fallback); whether it may be promoted to the TOP-LEVEL headline is decided
+    # in _aliases() so a failed group/paired analysis never silently becomes Pearson.
     if out["p_value"] is None and correlations:
         best = correlations[0]["result"]
         out["p_value"] = best.get("pearson_p")
@@ -888,7 +1094,55 @@ def _legacy_fields(primary: dict[str, Any] | None,
         ci = best.get("pearson_ci95") or [None, None]
         out["ci_lower"], out["ci_upper"] = ci[0], ci[1]
         out["test"] = "Pearson correlation"
+        out["source"] = "correlation"
     return out
+
+
+def _legacy_test_label(primary: dict[str, Any], source: str) -> str:
+    """A label that names the SAME test whose p is selected for the legacy headline."""
+    primary_test = str(primary.get("primary_test") or "")
+    if source == "ttest_welch":
+        if primary_test.startswith("Welch t"):
+            return primary_test
+        return "Welch t-test (Welch-Satterthwaite df; legacy reference)"
+    if source == "ttest_student":
+        if primary_test.startswith("Student t"):
+            return primary_test
+        return "Student t-test (equal variances; legacy reference)"
+    if source == "anova":
+        if primary_test.startswith("one-way ANOVA"):
+            return primary_test
+        return "one-way ANOVA (normal in all groups, equal variances) + Tukey HSD"
+    if source == "kruskal_wallis":
+        if primary_test.startswith("Kruskal-Wallis"):
+            return primary_test
+        return "Kruskal-Wallis (normality rejected) + pairwise Mann-Whitney with Holm"
+    if source == "welch_anova":
+        if primary_test.startswith("Welch ANOVA"):
+            return primary_test
+        return "Welch ANOVA (normal in all groups, unequal variances) + pairwise Welch with Holm"
+    return primary_test or "legacy test"
+
+
+def _legacy_conclusion(legacy: dict[str, Any], alpha: float = 0.05) -> str:
+    """Conclusion sentence for the complete legacy headline (test/p/effect/CI same source)."""
+    p_value = legacy.get("p_value")
+    if p_value is None:
+        return "无法给出 legacy 推断结论（见 limitations）。"
+    test = legacy.get("test") or "legacy test"
+    significant = float(p_value) < alpha
+    head = ("在 α=%.2g 下具有统计学意义" % alpha) if significant else ("在 α=%.2g 下未达到统计学显著" % alpha)
+    effect_name = legacy.get("effect_size_name") or "效应量"
+    value = legacy.get("effect_size")
+    ci = [legacy.get("ci_lower"), legacy.get("ci_upper")]
+    if value is not None:
+        effect_text = (f"{effect_name} = {util.round_sig(value)}，95% CI "
+                       f"[{util.round_sig(ci[0])}, {util.round_sig(ci[1])}]")
+    else:
+        effect_text = f"{effect_name} 不可计算"
+    return (f"{head}（{test}）：p = {util.round_sig(p_value)}，{effect_text}。"
+            "这是顶层 legacy 兼容口径的完整结果；统计显著不等于实际重要，"
+            "需结合效应量区间与学科阈值判断；主检验结果见 primary_result。")
 
 
 def _results_by_test(primary: dict[str, Any] | None) -> dict[str, Any]:
@@ -1005,8 +1259,13 @@ def _qa_checks(result: dict[str, Any], primary: dict[str, Any] | None,
                canonical: dict[str, Any], raw: pd.DataFrame, cleaned: pd.DataFrame,
                alpha: float = 0.05, comparison_attempted: bool = False) -> dict[str, Any]:
     canonical_p = canonical.get("p_raw")
-    alias_p = result.get("p_value")
+    top_p = result.get("p_value")
+    primary_p = result.get("p_value_primary")
+    legacy_p = result.get("p_value_legacy")
+    headline_mode = result.get("headline_mode")
     canonical_effect = (canonical.get("effect_size") or {}).get("value")
+    legacy_result = result.get("legacy_result") or {}
+    expected_top_p = {"legacy_compat": legacy_p, "correlation": legacy_p, "primary": canonical_p}.get(headline_mode)
     return {
         "raw_rows": int(len(raw)),
         "clean_rows": int(len(cleaned)),
@@ -1018,10 +1277,16 @@ def _qa_checks(result: dict[str, Any], primary: dict[str, Any] | None,
         "effect_size_present": bool(result.get("effect_size") is not None),
         "confidence_interval_present": bool(result.get("ci_lower") is not None),
         "primary_result_present": bool(canonical.get("test")),
-        "alias_p_matches_primary_result": (alias_p == canonical_p) if canonical_p is not None else alias_p is None,
-        "alias_effect_matches_primary_result": result.get("effect_size") == canonical_effect,
-        "top_level_test_matches_primary": (result.get("test") == canonical.get("test"))
-                                          if canonical.get("p_raw") is not None else None,
+        "p_value_primary_matches_primary_result": (primary_p == canonical_p) if canonical_p is not None else primary_p is None,
+        "p_value_top_matches_headline": (top_p == expected_top_p) if headline_mode else top_p is None,
+        "top_level_test_matches_headline": (
+            (result.get("test") == result.get("test_legacy")) if headline_mode in {"legacy_compat", "correlation"}
+            else ((result.get("test") == result.get("test_primary")) if headline_mode == "primary" else None)
+        ),
+        "legacy_result_complete": (
+            bool(legacy_result) and legacy_result.get("p_raw") == legacy_p
+            and all(key in legacy_result for key in ("test", "effect_size", "ci95", "conclusion"))
+        ) if legacy_p is not None else None,
         "no_silent_correlation_fallback": (not comparison_attempted)
                                           or canonical.get("p_raw") is not None
                                           or result.get("test") is None,
@@ -1031,14 +1296,19 @@ def _qa_checks(result: dict[str, Any], primary: dict[str, Any] | None,
                                                               "test_primary", "effect_name_primary")),
         "legacy_track_present": all(key in result for key in ("p_value_legacy", "effect_size_legacy",
                                                              "test_legacy")),
-        "p_zero_preserved": (canonical_p != 0.0) or (alias_p == 0.0),
+        "legacy_result_present": result.get("legacy_result") is not None,
+        "headline_mode": headline_mode,
+        "p_zero_preserved": (
+            (canonical_p != 0.0) or (primary_p == 0.0)
+        ) and ((legacy_p != 0.0) or (top_p == 0.0)),
         "alpha_used": alpha,
         "multiple_comparison_correction": "Holm (per family + one global family per case)",
         "global_holm_present": (result["inference"].get("global_holm") or {}).get("family_size", 0) > 0,
         "deterministic_design": "seeded bootstrap, stable ordering, Agg figures",
-        "primary_conclusion_visible": bool(result.get("conclusion")),
+        "primary_conclusion_visible": bool(result.get("conclusion_primary") or result.get("conclusion")),
         "checks": [
-            "all top-level aliases are derived from result.primary_result",
+            "top-level p/test/effect/CI/conclusion are one complete legacy-compatible headline; "
+            "primary_result is the statistically selected primary analysis; legacy_result records the headline source",
             "raw row count equals duplicate removal + kept rows",
             "listwise deletion counts recorded per column",
             "coercion failures recorded with sample values",

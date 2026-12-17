@@ -568,3 +568,125 @@ def parse_task_md(text: str | None) -> dict[str, Any]:
             "result.json keeps its full evidence schema plus common top-level aliases."
         )
     return info
+
+
+CONTRACT_DOC_SUFFIXES = (".json", ".md", ".txt", ".yaml", ".yml")
+CONTRACT_DOC_SKIP = CONTRACT_SKIP_TOKENS | {
+    "schema", "$schema", "$id", "id", "title", "description", "definitions", "defs",
+    "fields", "field", "contents", "format", "source", "version", "metadata",
+}
+
+
+def _looks_like_field(name: str) -> bool:
+    name = str(name).strip()
+    if not name or name.lower() in CONTRACT_DOC_SKIP:
+        return False
+    return bool(CONTRACT_NAME_RE.match(name)) and len(name) <= 60
+
+
+def parse_contract_document(text: str | None) -> dict[str, Any]:
+    """Parse a standalone output-contract document (JSON schema/object or Markdown table/list).
+
+    JSON-Schema semantics: `required` is mandatory, `properties` is optional.
+    A plain JSON object with no schema markers is treated as {field: description} (all required).
+    Markdown: field tables and bullet/"name:" lines are treated as required fields.
+    """
+    info: dict[str, Any] = {"required_fields": [], "optional_fields": [],
+                            "source_kind": None, "notes": []}
+    if not text:
+        return info
+    stripped = text.strip()
+    obj: Any = None
+    parsed_json = False
+    try:
+        obj = json.loads(stripped)
+        parsed_json = True
+    except Exception:
+        parsed_json = False
+    if parsed_json:
+        info["source_kind"] = "json"
+        required = collect_contract_fields(obj)
+        optional = [name for name in collect_contract_properties(obj) if name not in required]
+        if isinstance(obj, dict) and not required:
+            schema_markers = {"properties", "required", "type", "$schema", "items"}
+            if not any(key in obj for key in schema_markers):
+                # plain {field: description} contract document
+                plain = [str(key) for key in obj if _looks_like_field(str(key))]
+                required = plain
+            else:
+                info["notes"].append("JSON contract has no `required` list; properties treated as optional")
+        info["required_fields"] = required[:80]
+        info["optional_fields"] = optional[:80]
+        return info
+
+    info["source_kind"] = "markdown"
+    # Reuse task.md keyword-section parsing first (handles tables, fenced JSON, prose segments).
+    parsed = parse_task_md(text)
+    required = list(parsed.get("required_fields") or [])
+    optional = list(parsed.get("optional_fields") or [])
+    if not required:
+        # Standalone table/list contract: first column of tables, bullets, and `name:` lines.
+        found: list[str] = []
+        for line in text.splitlines():
+            stripped_line = line.strip()
+            if not stripped_line:
+                continue
+            if stripped_line.startswith("|"):
+                cells = [cell.strip() for cell in stripped_line.strip("|").split("|")]
+                if cells:
+                    name = re.match(r"^`?([A-Za-z_\u4e00-\u9fff][A-Za-z0-9_.\u4e00-\u9fff]{0,59})`?$",
+                                    cells[0])
+                    if name and _looks_like_field(name.group(1)):
+                        found.append(name.group(1))
+                continue
+            bullet = re.match(r"^[-*+]\s+`?([A-Za-z_][A-Za-z0-9_.]{0,59})`?", stripped_line)
+            colon = re.match(r"^`?([A-Za-z_][A-Za-z0-9_.]{0,59})`?\s*[:：]", stripped_line)
+            match = bullet or colon
+            if match and _looks_like_field(match.group(1)):
+                found.append(match.group(1))
+        required = list(dict.fromkeys(required + found))
+    info["required_fields"] = required[:80]
+    info["optional_fields"] = [name for name in optional if name not in required][:80]
+    return info
+
+
+def discover_contract_files(roots: list[str], case: dict[str, Any] | None = None) -> list[str]:
+    """Find standalone output-contract files in the case dir, /input, /app/work or cwd.
+
+    Also honours contract-like file strings declared inside case.json. Never guesses
+    the contract's contents; only discovers the file for parsing.
+    """
+    candidates: list[str] = []
+    raw = (case or {}).get("raw")
+
+    def walk_strings(node: Any) -> None:
+        if isinstance(node, str):
+            text = node.strip()
+            if ("contract" in text.lower() and len(text) < 260
+                    and text.lower().endswith(CONTRACT_DOC_SUFFIXES)):
+                candidates.append(text)
+        elif isinstance(node, dict):
+            for item in node.values():
+                walk_strings(item)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                walk_strings(item)
+
+    walk_strings(raw)
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for name in names:
+            low = name.lower()
+            if "contract" in low and low.endswith(CONTRACT_DOC_SUFFIXES):
+                candidates.append(os.path.join(root, name))
+    resolved: list[str] = []
+    for candidate in candidates:
+        path = resolve_path(candidate, roots)
+        if path and path not in resolved:
+            resolved.append(path)
+    return resolved[:5]

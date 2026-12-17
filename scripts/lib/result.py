@@ -49,9 +49,9 @@ def _field_present(result: dict[str, Any], field: str) -> tuple[str, Any, str] |
     """Locate a contract field: exact top-level, nested, semantic alias, normalised alias."""
     if field in result:
         return ("top_level", result[field], "exact")
-    nested = _find_nested(result, field)
-    if nested is not None:
-        return (nested, True, "nested")
+    # Semantic aliases are checked before nested fields: a contract field must be
+    # materialised at the TOP LEVEL when its alias source exists, even if some nested
+    # object happens to contain the same key name.
     aliases = CONTRACT_ALIASES.get(field.lower(), [])
     for target in aliases:
         if target in result:
@@ -63,6 +63,9 @@ def _field_present(result: dict[str, Any], field: str) -> tuple[str, Any, str] |
     for key in result:
         if isinstance(key, str) and key != field and _norm_name(key) == normalized:
             return (f"normalized:{key}", result[key], "normalized")
+    nested = _find_nested(result, field)
+    if nested is not None:
+        return (nested, True, "nested")
     return None
 
 
@@ -79,7 +82,7 @@ def contract_check(result: dict[str, Any], required_fields: list[str],
             continue
         location, value, match = hit
         present.append({"field": field, "location": location, "value_present": value is not None,
-                        "match": match})
+                        "match": match, "value": value})
         if match != "exact":
             mapped.append({"requested": field, "matched": location, "match": match})
         target_name = location.split(":", 1)[-1]
@@ -229,6 +232,10 @@ def render_report(result: dict[str, Any]) -> str:
     lines.append("")
     lines.append(f"状态：**{result.get('status')}** ｜ 生成时间（UTC）：{result.get('generated_at_utc')}")
     lines.append("")
+    lines.append("口径说明：本报告正文使用 **primary_result**（统计主检验）。result.json 顶层 "
+                 "p_value/effect_size/test/conclusion 是完整自洽的 **legacy 兼容口径**（v1 选择顺序），"
+                 "legacy 明细见 result.json 的 `legacy_result` 与 `*_legacy` 字段；两套口径不要混读。")
+    lines.append("")
     lines.append("## 1. 数据与口径")
     source = data.get("source") or {}
     lines.append(f"- 输入文件：`{source.get('path')}`（{source.get('loader')}，{source.get('rows')} 行 × {len(source.get('columns') or [])} 列）")
@@ -299,8 +306,22 @@ def render_report(result: dict[str, Any]) -> str:
             ci = diff.get("ci95") or [None, None]
             lines.append(f"- 均值差：{_fmt(diff.get('estimate'))}，95% CI [{_fmt(ci[0])}, {_fmt(ci[1])}]（{diff.get('direction')}）")
         lines.append("- 解释规则：p 值只说明“在零假设下出现这么极端结果的概率”，不等于效应大小，也不等于实际意义。")
-        if result.get("conclusion"):
-            lines.append(f"- 一句话结论：{result.get('conclusion')}")
+        primary_conclusion = result.get("conclusion_primary") or result.get("conclusion")
+        if primary_conclusion:
+            lines.append(f"- 主检验一句话结论：{primary_conclusion}")
+    lines.append("")
+    lines.append("## 5.1 顶层兼容口径（legacy headline）")
+    legacy_result = result.get("legacy_result") or {}
+    if legacy_result:
+        lines.append(f"- 检验：{legacy_result.get('test')}")
+        lines.append(f"- p = {_fmt(legacy_result.get('p_raw'))}")
+        legacy_effect = legacy_result.get("effect_size") or {}
+        if legacy_effect.get("value") is not None:
+            lines.append(f"- 效应量：{legacy_effect.get('name')} = {_fmt(legacy_effect.get('value'))}")
+        lines.append(f"- 一句话结论：{legacy_result.get('conclusion')}")
+        lines.append(f"- 用途：仅用于与旧版字段/历史评测对照；主分析请看 primary_result。")
+    else:
+        lines.append("- 本案例没有 legacy 兼容口径（例如配对训练或主检验无 legacy 对应项）；顶层字段取主检验口径。")
     lines.append("")
     lines.append("## 6. 不确定性与限制")
     for item in result.get("limitations") or []:

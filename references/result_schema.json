@@ -2,12 +2,14 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "rigorous-case-stats result.json (core fields)",
   "type": "object",
-  "required": ["case_id", "status", "analysis_status", "contract_status", "primary_result", "analysis", "data", "cleaning", "descriptive", "inference", "contract", "qa", "run_manifest"],
+  "required": ["case_id", "status", "analysis_status", "contract_status", "delivery_status", "headline_mode", "primary_result", "legacy_result", "analysis", "data", "cleaning", "descriptive", "inference", "contract", "qa", "run_manifest"],
   "properties": {
     "case_id": {"type": "string"},
     "status": {"enum": ["complete", "partial", "failed"]},
     "analysis_status": {"enum": ["complete", "partial", "failed"]},
-    "contract_status": {"enum": ["complete", "partial", "not_checked", "pending"]},
+    "contract_status": {"enum": ["complete", "partial", "unknown"]},
+    "delivery_status": {"enum": ["complete", "partial", "failed"]},
+    "headline_mode": {"enum": ["legacy_compat", "primary", "correlation", null]},
     "generated_at_utc": {"type": "string"},
     "primary_result": {
       "type": "object",
@@ -29,7 +31,35 @@
           }
         },
         "ci95": {"type": ["array", "null"]},
+        "sample_size": {"type": ["number", "null"]},
+        "outcome": {"type": ["string", "null"]},
+        "group": {"type": ["string", "null"]},
+        "conclusion": {"type": ["string", "null"]},
+        "ci_status": {"enum": ["computed", "not_computed", null]},
         "selection_reason": {"type": ["string", "null"]}
+      }
+    },
+    "legacy_result": {
+      "type": ["object", "null"],
+      "properties": {
+        "test": {"type": ["string", "null"]},
+        "p_raw": {"type": ["number", "null"]},
+        "effect_size": {
+          "type": ["object", "null"],
+          "properties": {
+            "name": {"type": ["string", "null"]},
+            "value": {"type": ["number", "null"]},
+            "ci95": {"type": ["array", "null"]}
+          }
+        },
+        "ci95": {"type": ["array", "null"]},
+        "ci_status": {"enum": ["computed", "not_computed", null]},
+        "sample_size": {"type": ["number", "null"]},
+        "outcome": {"type": ["string", "null"]},
+        "group": {"type": ["string", "null"]},
+        "conclusion": {"type": ["string", "null"]},
+        "source": {"type": ["string", "null"]},
+        "selection_rule": {"type": ["string", "null"]}
       }
     },
     "analysis": {
@@ -41,7 +71,10 @@
         "alpha": {"type": "number"},
         "multiple_comparison": {"type": "string"},
         "selection_rule": {"type": "string"},
-        "paired": {"type": "boolean"}
+        "paired": {"type": "boolean"},
+        "parameter_sources": {"type": "object"},
+        "headline_mode": {"enum": ["legacy_compat", "primary", "correlation", null]},
+        "headline_note": {"type": "string"}
       }
     },
     "data": {"type": "object"},
@@ -63,6 +96,7 @@
         "optional_fields": {"type": "array", "items": {"type": "string"}},
         "present": {"type": "array"},
         "mapped": {"type": "array"},
+        "emitted_from_alias": {"type": "array", "items": {"type": "string"}},
         "missing": {"type": "array", "items": {"type": "string"}},
         "unmapped": {"type": "array", "items": {"type": "string"}},
         "type_issues": {"type": "array"},
@@ -86,13 +120,19 @@
     "ci_upper": {"type": ["number", "null"]},
     "test": {"type": ["string", "null"]},
     "conclusion": {"type": ["string", "null"]},
+    "conclusion_primary": {"type": ["string", "null"]},
+    "conclusion_legacy": {"type": ["string", "null"]},
     "p_value_primary": {"type": ["number", "null"]},
     "effect_size_primary": {"type": ["number", "null"]},
     "effect_name_primary": {"type": ["string", "null"]},
     "test_primary": {"type": ["string", "null"]},
     "p_value_legacy": {"type": ["number", "null"]},
     "effect_size_legacy": {"type": ["number", "null"]},
+    "effect_size_legacy_name": {"type": ["string", "null"]},
+    "ci_lower_legacy": {"type": ["number", "null"]},
+    "ci_upper_legacy": {"type": ["number", "null"]},
     "test_legacy": {"type": ["string", "null"]},
+    "legacy_result": {"type": ["object", "null"]},
     "results_by_test": {"type": "object"}
   }
 }
