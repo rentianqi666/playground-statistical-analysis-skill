@@ -13,7 +13,8 @@
 - GitHub repo：`https://github.com/rentianqi666/playground-statistical-analysis-skill`
 - v4 代码/文档快照 GitHub commit：`47f87a5bee2d6c2e884a227c1dc464f8fe1b8295`
   （本证据文件随后的 docs-only 提交补充；提交平台时以包内文件为准）
-- v4 包检查（含本文件）：32 文件 / 368,360 字节 / sha256 `a5b47ea2169a01344b92f9ec17dd60b07e8e954d36418efb8572f8085eb2ecf6` / **PASS**
+- v4 包检查（含本文件）：`check_package.py` **PASS**（32 文件；自引用账本编辑会改变最终
+  sha256，精确值以提交前最后一次包检查/提交回执为准）
 
 ## 回归定位（V4-FIX-001）
 
@@ -47,7 +48,7 @@
 - [x] Iris 顶层检验名与 p 同源；Wine 默认/显式分组一致；Concrete 相关散点保留
 - [x] 零方差、缺失、配对、Fisher、alpha 等边界测试通过
 - [x] 原始必填契约字段写到 result.json 顶层（磁盘回读）
-- [x] `check_package.py` PASS（加入本文件后需再跑一次）
+- [x] `check_package.py` PASS（32 文件；含本文件；提交前再跑一次并以输出为准）
 - [ ] GitHub commit（推送后回填）
 - [ ] trace 用 `make_trace.js` 脱敏（提交前）
 - [ ] 平台评分管线恢复（2026-12-17 仍有 0 分/pending 批次）
