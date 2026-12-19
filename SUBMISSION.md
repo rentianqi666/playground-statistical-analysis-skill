@@ -1,246 +1,69 @@
-# SUBMISSION — 统计分析与结果解读 Skill（v4）
+# 提交说明：rigorous-case-stats v5
 
-- 题目：`challenge-c0e1e220`（统计分析与结果解读，ARMI:2611.000144v2）
-- 作品：`rigorous-case-stats` —— 可在 Agent 中调用的统计分析与结果解读 Skill（纯文本资源）
-- 版本：v4（2026-12-17）；v1 attempt 161712 得 75.33（当前第 3），v2 attempt 164342 得 70.33，v3 attempt 165889 得 70.00
-- GitHub：<https://github.com/rentianqi666/playground-statistical-analysis-skill>
-- 许可：未声明许可证即保留全部权利；本目录内容仅用于本题评审
+## 好任务
 
----
+`challenge-c0e1e220` 的固定科研案例要求的不只是“算出一个 p 值”。它要求把带缺失、重复、异常值、单位与数据库字段的数据真正处理到可统计状态，说明方法假设与设计结构，报告效应量和置信区间，保留可复核证据，并按每个案例动态的 `output_contract` 交付 `result.json`。现实中，很多工具的报告缺少清洗口径、假设检查、效应量区间和可复算路径；一个只在作者机器上跑过一次的脚本不足以支撑科研结论。
 
-## 一、好任务：它解决什么真实问题
+我们选择的真实问题是：**让统计 Agent 先说明“将如何分析”，再实际计算，最后由一个独立进程从原始文件复算并核验证据，而不是让 p 值反过来决定方法。**
 
-科研人员拿到的数据往往不是干净的表：缺失被当成 0、整行删除却不报数、重复记录
-让样本量虚增、异常值直接进均值、三组塞进两样本 t 检验、只报 p 值不报效应量与区间、
-多重比较不校正、配对数据按独立样本、代码在别人机器上跑不出来、
-数据库字段单位是 μg 还是 mg 无人交代。这些错误不会让数字“算不出来”，
-但会让数字**不能写进报告**。
+## 好作品
 
-本题要求把这类高频、可检查的分析做成可复跑的 Skill。本作品聚焦本题规定的五个方向
-（描述统计、推断统计、效应量、置信区间、结果解释），覆盖题面点名的七类情形：
-缺失值、异常值、重复记录、统计假设、图表选择、代码运行、数据库字段。
+### 使用方式
 
-## 二、好作品：怎么用、怎么判断
+Skill 安装在 `/skills/weekly-skill`，默认读取 `/input/case.json`、`task.md` 和真实材料，最终写到 `/app/output`：
 
-### 交付物结构
+1. `python /skills/weekly-skill/scripts/prepare_case.py --work /app/work`
+   - 自动发现真实数据（CSV/TSV/`.data`/Excel/JSON/只读 SQLite）、数据字典和显式 `output_contract`；
+   - 识别无表头/表头、跳过 notes/readme/provenance 表选 SQLite 数据表、解析字典单位与显式缺失编码；
+   - 写出 `bootstrap.json`、`data_snapshot.csv` 和计划模板。**若表头或 SQLite 选表有歧义，计划中必须显式解决，执行器不会静默猜。**
+2. Agent 阅读 bootstrap、任务和诊断，写 `/app/work/analysis_plan.json`：
+   - 每道题的变量、方法、alpha/CI、预声明 fallback、重复/缺失策略；
+   - 方法由任务/设计决定，不能在看到 p 值后更换；
+   - 只有 `alpha=0.05` 与 95% CI（本版本明确边界）；
+   - 无方法就不能推断，返回 `blocked` 而不是自动凑检验。
+3. `python /skills/weekly-skill/scripts/run_case.py --work /app/work --output /app/output`
+   - **默认自动调用独立验证器**；写出 `result.json`、`report.md`、清洗/原始快照、描述统计、图表（带选择理由/sha256）、`run.json`、`verification.json`。
+4. `python /skills/weekly-skill/scripts/verify_output.py --work /app/work --output /app/output` 可重复执行，作为最终门控。
 
-```
-SKILL.md                     # 入口：运行卡、触发、输入输出、流程、硬性规则、失败降级
-TEST_MATRIX.md               # 本地测试矩阵（58 项自检 → 期望 → 命令）
-scripts/analyze.py           # 主入口：默认发现 /input → 清洗 → 假设 → 主检验 → primary_result
-scripts/lib/io_data.py       # 载入 + case.json/task.md 契约解析（段/表/JSON/JSON-Schema）+ 缺失码
-scripts/lib/clean.py         # 缺失/重复/异常值/百分号尺度/重复编号（全部留痕）
-scripts/lib/stats_core.py    # 描述、Shapiro/D'Agostino/Levene、主检验、配对、效应量、CI、Holm、primary_result
-scripts/lib/figures.py       # 箱线图/直方图/QQ/散点/相关热图（matplotlib 可选）
-scripts/lib/result.py        # result.json、表格、报告、契约核验（含类型检查）
-scripts/selftest.py          # 58 项自检
-scripts/baseline_compare.py  # 基线 vs Skill 对照（--repeats 3）
-scripts/check_package.py     # 文本/体积/frontmatter/凭证合规检查
-references/*.md + *.json     # 清洗、选法、效应量与区间、图表、解释、SQLite、schema、复现、
-                             # 对照协议、异常处理、决策记录、结果 Schema 示例
-examples/                    # 合成最小示例（输入、case.json、运行记录），明确标注“示例”
-```
+### 关键能力
 
-### 调用方式（平台安装到 `/skills/weekly-skill` 后）
+- 输入：无表头 `.data`、带表头 CSV、文本字典、只读 SQLite（notes 表不误选）、Excel/JSON、显式缺失码；缺失不插补，重复默认保留并报告，离群值只标记不删除。
+- 统计：两独立组 t/Welch/Mann-Whitney；多组 ANOVA/Welch ANOVA/Kruskal；Pearson/Spearman；配对 t/Wilcoxon；卡方/Fisher（2×2）；与检验匹配的效应量和 95% CI；组内 posthoc 和跨问题 Holm/BH。
+- Agent 计划：fallback 只能按预声明条件和诊断触发；没有声明的条件失败则 `blocked`，不偷换方法。
+- 动态合同：从 case 顶层/嵌套字段、路径引用或显式 `output-contract*` 文件发现；支持 JSON Schema、fields、required/optional 列表、JSON 字符串、Markdown/文本表、无扩展名文件、中英文字段、类型感知取值与嵌套对象/数组。计算字段由脚本回填，Agent 的 `contract_values` 仅限非计算叙述/产物字段，计算字段会被拒绝。
+- 独立验证：验证器不导入分析器的统计执行模块；它从原始文件重新读入并用独立 scipy/numpy 公式复算 p、统计量、df、效应量、CI、posthoc 成对效应/CI、多重校正、n/缺失/重复行账；校验计划→fallback 链、合同根层/嵌套必填与类型、输出文件、报告结论和严格 JSON。
+- 诚实状态：`analysis_status`、`contract_status`、`verification_status` 与根 `status` 分离；缺合同/缺方法/歧义输入/未支持方法不会被包装成成功。
+- 公开示例：`examples/minimal_demo/` 提供合成输入、计划、调用和标为 `_illustrative` 的输出摘录（不是正式案例答案）。
 
-```bash
-# 首选：显式给出任务点名的输入/分组/结局（任务文件优先于推断，显式参数优先于文件）
-python /skills/weekly-skill/scripts/analyze.py --case-json /input/case.json \
-  --task-md /input/task.md --input /input/data.csv \
-  --group <分组> --target <结局> --out /app/output --seed 20260101
+### 适用边界
 
-# 兜底：只给 --out 时自动发现 /input/case.json、task.md、output_contract* 与数据
-python /skills/weekly-skill/scripts/analyze.py --out /app/output --seed 20260101
+本版本只支持 alpha=0.05/95% CI、2×2 Fisher、独立组/配对/相关/分类和描述统计；不做缺失插补、混合/纵向/生存模型、等价性检验、因果推断或任意合同语义猜测。合同字段超出语义映射时保留缺失原因或由 Agent 提供非计算叙述字段；不会伪造数字。
 
-# 配对设计 / 任务无分组列但要求比较 / 自定义 alpha / 缺失哨兵码
-python /skills/weekly-skill/scripts/analyze.py --paired --pair-col <id> \
-  --target <A> --paired-with <B> --out /app/output
-python /skills/weekly-skill/scripts/analyze.py --target <y> --auto-split median --out /app/output
-python /skills/weekly-skill/scripts/analyze.py --alpha 0.01 --out /app/output
-python /skills/weekly-skill/scripts/analyze.py --missing-codes "9999,-1" --out /app/output
+## 好效果
 
-# SQLite（语义选表：表名/列名命中 task.md 优先，候选写入 table_candidates）
-python /skills/weekly-skill/scripts/analyze.py --input /input/data.db --sql "SELECT * FROM <table>" \
-  --out /app/output
-```
+本作品没有把“更高分”写成无依据的自述；提交前做了可复现的本地 P0 回归（详见 `TEST_MATRIX.md`）：
 
-### 输入 / 输出契约
+- 公开 UCI 原始快照（非固定隐藏案例）：
+  - 无表头 Iris `.data` 150×5、Wine `.data` 178×14，SQLite（notes 1000 行 + observations 150 行）均选出正确数据；表头策略、选表原因、来源 SHA-256 和单位证据均落盘；
+  - 本地合同为测试合同（不是官方合同），四个输入回归的 `verification_status` 均为 `passed`，分别通过 51/51、51/51、52/52、51/51 项独立检查。
+- 合成边界回归：
+  - 缺失码（case 字段与字典文本）、显式重复排除、fallback 链（包括修掉一个 fallback 选择 bug）、跨问题 Holm、最小示例均通过；
+  - 方法覆盖 Student/Welch t、ANOVA/Welch ANOVA/Kruskal、Mann-Whitney、Pearson/Spearman、paired t/Wilcoxon、chi-square/Fisher；验证器与执行器数值一致；
+  - 合同形态覆盖 list、fields、properties-only、required_fields、plain map、JSON 字符串、独立 JSON、Markdown 表、无扩展名、中文字段、类型感知效应量、嵌套 `primary_result`/`results[]`/`data_quality`。
+- 负例：
+  - 无计划/无方法会被阻断；合同缺必填/类型错会被判失败；
+  - 修改 p、CI、n、合同必填、报告结论会被验证器判 `failed`（本地篡改测试全部拦截）；
+  - 嵌套缺必填也会被独立验证器抓住。
+- 包内自检：`scripts/selftest.py` 在无 UCI 文件、纯合成数据上通过 **19/19** 项检查（prepare/run/verify、表头/无表头、SQLite 选表、缺失码、合同解析/中文/嵌套、无方法阻断、篡改、fallback、端到端 demo）。
+- 复跑方式：`python /skills/weekly-skill/scripts/selftest.py`；真实案例的验证证据在每个案例的 `verification.json` 与 `result.json.verification` 中。 
+- 平台固定案例的正式评分由平台产生；本提交不伪造、不预置平台分数，也不提交固定案例的预制答案。
 
-- 输入：`/input/case.json`（数据路径、字段字典、`output_contract`、`missing_values`）、
-  `/input/task.md`（契约段/Markdown 表/JSON 代码块/JSON Schema）、实际数据文件；
-  找不到数据时 `status=failed` 并写明搜索过的位置，**不伪造数据**。
-- 输出：`/app/output/result.json`（主交付物）含 `case_id`、`status`、`analysis_status`、
-  `contract_status`（`complete/partial/unknown`）、`delivery_status`、`headline_mode`、
-  **`primary_result`**、**`legacy_result`**；顶层 `p_value/effect_size/effect_size_name/
-  ci_lower/ci_upper/test/conclusion` 是**同一 legacy 检验**的完整兼容口径（不是与
-  primary 混搭），统计主检验在 `primary_result` 与 `*_primary`；另附清洗、描述、假设、
-  推断、效应量与 95% CI、图、不确定性、限制、人工确认、来源与哈希、变更记录、
-  运行清单、契约核验（`required_fields/optional_fields/present/mapped/missing/
-  emitted_from_alias/type_issues/parse_status`）与 QA。
-- 附带 `cleaned_data.csv`、`descriptive.csv`、`inference.csv`、`cleaning_log.json`、
-  `run_meta.json`、`audit_report.json`、`report.md`、`figures/`、`logs/run.log`。
+### 本次架构改动的重点
 
-### v2 的关键修复（来自外部评审意见书与代码复核）
+- 不再依赖旧的“自动换方法”分析流程：方法必须由 Agent 预声明，fallback 只按条件触发；
+- 分析器与验证器分离：验证器独立读原文件、独立重算，避免“自己验证自己的结果”；
+- 输入适配从“只接受干净 CSV”扩展到真实研究材料的常见形态：无表头 `.data`、只读 SQLite 选表、显式缺失码、数据字典单位；
+- 动态合同从“固定字段”扩展到多形态、中英文、类型感知与嵌套结构，并且诚实区分 complete/partial/unverified；
+- 证据从“一个 result.json”扩展为原始快照、清洗表、计划副本、报告、图表索引、运行环境、合同报告、验证检查与严格 JSON。
 
-1. **主检验唯一化（P0）**：`primary_result` 是唯一事实源（test/statistic/df/p/estimand/
-   effect/CI）；别名、`inference.csv`、`report.md`、结论句、QA 全部由它派生。
-   修复了“主检验是 Mann-Whitney，但 `p_value` 取 Welch t；主检验是 Kruskal-Wallis，
-   但报告取 ANOVA p”的错配；`p=0.0` 用 `is not None` 保留，不再被 `or` 吞掉。
-2. **默认发现与契约（P0）**：不传 `--case-json`/`--task-md` 时自动回退
-   `/input/case.json`、`/input/task.md`（再退当前目录）；契约解析扩到 Markdown 表格、
-   ```json 代码块、JSON Schema `required/properties`、`case.json` 的契约键，
-   `contract` 给出 `present/missing/unmapped/type_issues/parse_status`。
-3. **配对实现（P0）**：`--paired --pair-col --target --paired-with` 真实执行配对 t / Wilcoxon
-   （差值的正态性、配对 CI、Cohen's d_z、matched-pairs rank-biserial）；参数不全则拒绝
-   （p 保持空、写 limitations），不再静默按独立样本或相关性处理。
-4. **统计口径（P1）**：2×2 期望频数<5 → Fisher 精确 p 作为主 p；n>5000 正态性用
-   D'Agostino（测不了记 `not_assessed`，不当通过）；零方差组记录 `zero_variance`；
-   `--alpha` 贯通；Hedges g 的 CI 不再重复乘 J；Kruskal 主检验的主效应量改为 ε²
-   （含 bootstrap CI）；Mann-Whitney/Kruskal 的估计目标写成分布/秩差异。
-5. **数据质量（P1）**：字典缺失码（`missing_values/sentinel_values`）与 `--missing-codes`；
-   百分号换算留痕（`percent_to_proportion/scale_changes`）；重复编号单独报告；
-   “保留重复 vs 删除重复”敏感性对照；数值类别编码（class/group/…）进入分组候选；
-   SQLite 语义选表 + 查询失败 `partial` 并列出可见表。
-6. **增益证据（P1）**：`baseline_compare.py --repeats 3`——同输入/同权限/3 次重复，
-   记录检查表、差异归因、稳定哈希与耗时；三次结果哈希一致（自测）。
-7. **生态**：`audit_report.json`、`TEST_MATRIX.md`、`references/decision_log.md`、
-   `references/result_schema.json`、结果 Schema 与真实字段对齐。
-
-### v3 的关键修复（2026-12-16，第二轮源码级复核）
-
-1. **契约：必填 vs 可选分开**：JSON-Schema `properties` 不再被当作必填（只认 `required`）；
-   `properties` 记为 `optional_fields`；`contract` 增 `optional_fields/optional_present/
-   optional_missing/mapped`。
-2. **契约语义别名映射**：`effect_name` ↔ `effect_size_name`、`sample_size`/`n_used` → `n`、
-   `method`/`test_name` → `test`、`ci_low/ci_high` → `ci_lower/ci_upper` 等；命中写入
-   `contract.mapped`，不再因为命名差异误判缺失。
-3. **状态拆分**：`status`（= `analysis_status`）只描述分析本身；`contract_status`
-   （`complete/partial/not_checked`）单独报告契约满足度。契约缺失不再把分析状态降为 partial。
-4. **双轨字段**：`p_value/effect_size/test` 始终是主检验（与 `primary_result` 一致）；
-   显式 `p_value_primary/effect_size_primary/test_primary`；v1 旧口径保留为
-   `p_value_legacy/effect_size_legacy/test_legacy`（只作对比，不作结论）。
-5. **不再静默回退 Pearson**：尝试过组间/配对分析但主检验不可计算时，顶层 `test`/`p_value`
-   保持为空并写 limitations；只有纯相关任务才让 Pearson 作为顶层结果。
-6. **默认分析路径**：显式参数优先、自动发现兜底；数值类别分组修复——只有 task.md 点名该列
-   （`group_like_used`）才作为默认分组，且不再被 outcome 候选过滤；`--target` 仍可显式选它。
-7. **验证**：自检 43 项（新增契约别名、properties 可选、状态拆分、数值类别默认分组、
-   无静默相关回退、双轨字段）；v1/v2/v3 用同一 UCI 数据跑三版对照。
-
-> 注意：v3 的“顶层 p_value/effect_size/test 始终是主检验”在 v4 被改为“顶层为完整 legacy
-> 兼容口径、主检验在 primary_result/*_primary”；v3 的其他修复在 v4 保留。见下节。
-
-### v4 的关键修复（2026-12-17，第三轮评审与冲突裁决）
-
-1. **顶层 legacy 兼容口径（自洽版）**：顶层 `p_value/effect_size/effect_size_name/
-   ci_lower/ci_upper/test/conclusion` 统一来自**同一个 legacy 检验**（v1 旧顺序）；
-   `legacy_result` 保存完整同一口径对象；`headline_mode` 标注（`legacy_compat` / `primary`
-   / `correlation`）。`primary_result`、`p_value_primary`、`effect_size_primary`、
-   `test_primary`、`conclusion_primary` 保留统计上真正选中的主检验；
-   `p_value_legacy` 等旧字段仍保留。**不再出现 v1 的“test 写 Welch ANOVA、p 用 ANOVA”
-   混搭。** 仅纯相关任务顶层为 Pearson；配对等无 legacy 对应项时顶层取 primary。
-2. **组间比较不再机械加相关性散点**：组间比较只保留箱线+点、QQ、直方图、相关热图；
-   纯相关/配对保留散点；每张图记录 `purpose` 与 `selection_reason`。
-3. **原始 output_contract 字段真正落地**：自动发现并解析 `/input/output_contract*`
-   （JSON Schema/字段表/Markdown）；`required` 必填、`properties` 仅可选；
-   别名命中的必填字段会把**原始字段名**写入 result.json 顶层
-   （`contract.emitted_from_alias` 留痕）；无契约时 `contract_status=unknown`，不伪装 complete。
-4. **状态与参数来源**：`analysis_status`、`contract_status`、`delivery_status` 分离；
-   `analysis.parameter_sources` 与 `comparison.group_source` 记录
-   explicit / task.md / inferred；显式 `--group` 会从默认 outcome 排除；
-   默认与显式运行收敛到同一任务语义。
-5. **验证**：自检 **58 项**（新增 legacy_result 完整、双轨一致、默认/显式等价、
-   无机械散点、契约字段落地、独立契约文档、状态 unknown 等）；v1/v3/v4 同一 UCI 对照。
-6. **回归定位（2026-12-17）**：自检曾从 55/55 退化为 25/55。根因是 **selftest 继承调用者 cwd**，
-   自动发现读到了外部 `case.json/task.md/output_contract*`；已改为每个 case 独立 cwd（结束后恢复）。
-   另修正契约字段匹配顺序（语义别名优先于同名嵌套字段，确保 `sample_size` 等原始必填字段真的写到顶层），
-   多候选契约文件按固定优先级使用第一份并报告冲突；primary/legacy 两套结果都补齐
-   n/分组/结局/结论/CI 状态。隔离与修复后 **58/58** 通过。
-
-> 诚实边界：v4 顶层 legacy 口径是三方意见冲突后的工程裁决（v1 实证最高 + 豆包 v2/GPT v3
-> 建议顶层回 v1；第三轮阅卷人建议保持 primary + 兼容层；v3 未回滚未涨分）。两套口径都
-> 完整、自洽、可对照；官方 output-contract 与白板仍不可见，不能证明哪一个口径是评分器
-> 的偏好。若官方要求顶层必须是主检验口径，只需把 `p_value` 等指向 `*_primary`（文档已给出
-> 字段语义，代码里 `_aliases` 的 headline 选择是单点可切换的）。
-
-## 三、好效果：对照证据（真实运行，可复算）
-
-### 3.1 自检
-
-```bash
-python scripts/selftest.py
-```
-
-结果：**58/58 通过**（两组 t、三组 ANOVA+Tukey、缺失/重复/异常值、零方差、
-小样本、全缺失列、分类关联、确定性、契约段落与 JSON Schema、MW/Student/Welch
-双轨口径与 legacy_result 完整、p=0.0 保留、配对 t/Wilcoxon、配对参数不全拒绝、alpha 传播、
-缺失码、重复编号、数值类别编码、Fisher 主 p、零参数默认发现、SQLite 失败 partial、
-默认/显式分组等价、无机械散点、契约原字段落地、独立契约文档与 unknown 状态）。
-
-### 3.2 基线与 Skill 的公平对照（合成示例，同一输入/变量/工具，3 次重复）
-
-```bash
-python scripts/baseline_compare.py --input examples/example_input.csv --group group \
-  --target value --out /tmp/compare --seed 20260101 --repeats 3
-```
-
-| 检查项 | 基线（无 Skill） | 本 Skill |
-|-|-|-|
-| 缺失值有计数、不静默删除 | 无 | 有（删 2 行，未插补） |
-| 重复记录有规则与计数 | 无 | 有（删 4 行） |
-| 异常值有规则与计数 | 无 | 有（双规则共识 2 个，保留原值） |
-| 正态性/方差齐性检验 | 无 | 有（Shapiro ×3、Levene） |
-| 方法与设计匹配 | 3 次未校正两两 t 检验 | Kruskal-Wallis + MW+Holm |
-| 效应量 | 无 | ε² = 0.6016（绑定主检验） |
-| 95% 置信区间 | 无 | [0.2861, 0.8827] |
-| 多重比较校正 | 无 | 族内 Holm + 全局 Holm |
-| 限制与边界 | 无 | 有 |
-| 代码/种子/日志/输入哈希 | 无 | 有 |
-
-通过项：**基线 0/10，Skill 10/10**；三次重复的稳定哈希一致。
-
-需要诚实说明：数字差异本身不是“对错”证据——基线未校正、未检验假设，它与 Skill 的
-p 值/结论不同是方法选择的结果。本对照证明的是**证据覆盖面与可复核性**的差异，
-而不是宣称某一个数字必然正确。
-
-### 3.3 示例案例的主要结果
-
-示例（合成）：主检验 Kruskal-Wallis H=18.2434，p=1.0927e-04；
-ε²=0.601609，95% CI [0.286122, 0.882741]；事后 MW+Holm 三对均显著。v4 顶层
-legacy 兼容口径为 one-way ANOVA（F=7.107，p=0.00331，η²=0.3449 [0.1753, 0.9199]），
-`headline_mode=legacy_compat`；两套完整结果见 `examples/example_run.md`。
-
-## 四、适用边界与不适用情况
-
-- 适用：两/多组独立比较、配对比较、相关分析、分类关联、描述统计与解释；
-  CSV/TSV/Excel/JSON/SQLite；每组 n ≥ 2（推断建议 ≥3）。
-- 不适用：实验设计、样本量估算、meta 分析、时间序列、机器学习、因果推断。
-- 已知限制：不做插补（整行剔除并计数）；不做单位换算；配对需显式给配对列；
-  `--auto-split` 只在任务要求比较且无分组列时使用并在 limitations 写明；
-  全局 Holm 的“族”默认按案例内所有主检验 + 相关 + 关联，必要时人工调整。
-
-## 五、复现与合规
-
-- 运行：`python scripts/selftest.py`、`python scripts/analyze.py ...`；
-  依赖 Python ≥3.10 + numpy/pandas（scipy 推断、matplotlib 图，缺失自动降级）。
-- 本目录只含 UTF-8 文本，无二进制、无符号链接、无账号凭证或 API Key。
-- 未提交任何预制答案或正式案例结果；三个官方案例由平台注入运行。
-- 根目录 `GITHUB_URL.txt` 第一行是公开仓库地址（匿名可访问，已验证）。
-
-## 六、变更记录
-
-- v1（2026-12-14）：初版，attempt 161712，75.33 分，第 2 名。
-- v2（2026-12-15）：按两份外部评审意见书（豆包 / GPT）与自查 D1–D9 修复：
-  主检验唯一化与 p=0 保留；默认发现 /input 与契约解析扩展；配对实现；
-  Fisher 主 p；n>5000；零方差记录；全局 Holm；Hedges g 区间修正；alpha 贯通；
-  缺失码/百分号/重复编号/数值类别/SQLite 语义选表与失败 partial；
-  34 项自检；3 次重复对照；audit_report / TEST_MATRIX / decision_log / result_schema。
-- v3（2026-12-16）：按第二轮源码级复核（豆包 + GPT）做“兼容优先”修复：
-  契约必填/可选分开（properties 不当必填）+ 语义别名映射 + `contract_status` 与
-  `analysis_status` 拆分；双轨字段（主检验轨 + v1 legacy 轨）；禁止主检验不可计算时
-  静默回退 Pearson；数值类别分组只按 task.md 点名且修复 outcome 过滤 bug；
-  显式参数优先、自动发现兜底；43 项自检。
-- v4（2026-12-17）：第三轮冲突裁决后的“兼容性收敛 + 自洽 legacy 顶层”版：
-  顶层口径改回 v1 顺序且同源（legacy_result 完整）、主检验规范轨道保留；
-  删除组间比较机械散点（每图 purpose/selection_reason）；自动解析独立 output_contract
-  文档并把原始必填字段落地；三状态拆分、参数来源记录、默认/显式分组等价；
-  58 项自检；v1/v3/v4 三版对照。
+GitHub：https://github.com/rentianqi666/playground-statistical-analysis-skill

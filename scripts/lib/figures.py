@@ -1,6 +1,6 @@
 """Figures: rendered only when matplotlib is importable; every figure records its code path.
 
-Rules (references/figures.md): label axes with units, keep raw scale (no cosmetic truncation),
+Rules (see references/methods-and-interpretation.md): label axes with units, keep raw scale (no cosmetic truncation),
 show sample size, and store a caption + sha256 next to the PNG.
 """
 

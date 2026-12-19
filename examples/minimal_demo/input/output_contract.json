@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "required": ["case_id", "status", "p_value", "effect_name", "sample_size", "n_rows"],
+  "properties": {
+    "case_id": {"type": "string"},
+    "status": {"type": "string", "enum": ["ok", "partial", "failed"]},
+    "p_value": {"type": "number"},
+    "effect_name": {"type": "string"},
+    "sample_size": {"type": "integer"},
+    "n_rows": {"type": "integer"},
+    "notes": {"type": "string"}
+  }
+}

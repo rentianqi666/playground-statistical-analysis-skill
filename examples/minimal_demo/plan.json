@@ -1,0 +1,32 @@
+{
+  "schema_version": "5.0",
+  "case_id": "demo-synthetic",
+  "plan_source": "agent",
+  "data": {
+    "header_policy": "header",
+    "table": null
+  },
+  "derive": [],
+  "group_order": {},
+  "multiple_comparison": "none",
+  "contract_values": {
+    "notes": "Synthetic illustrative demo; the -99 row was declared missing and excluded from the test."
+  },
+  "research_questions": [
+    {
+      "id": "RQ1",
+      "role": "primary",
+      "objective": "Compare value between groups A and B",
+      "type": "group_compare",
+      "outcome": "value",
+      "group": "group",
+      "method": "mann_whitney_u",
+      "fallbacks": [],
+      "alpha": 0.05,
+      "ci_level": 0.95,
+      "posthoc": "none",
+      "duplicate_policy": "preserve_and_report",
+      "missing_policy": "complete_case"
+    }
+  ]
+}

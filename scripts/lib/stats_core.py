@@ -1,11 +1,13 @@
-"""Statistics core: descriptives, assumption checks, test selection, effect sizes and CIs.
+"""Statistics core: descriptives, assumption diagnostics, tests, effect sizes and CIs.
 
-Design rules (see references/test_selection.md):
-- normality first (Shapiro-Wilk per group, 3 <= n <= 5000), variance equality second (Levene);
-- the parametric test is primary only when its assumptions hold; otherwise the robust
-  alternative is primary and the parametric result is reported next to it, never dropped;
-- every inferential result carries an effect size with a 95% confidence interval;
-- multiple comparisons are Holm-adjusted across all tests in one case.
+v5 notes:
+- It is a computation library. Method selection is plan-driven in plan_exec.py;
+  recomputation is independent in verify_math.py/verify_output.py.
+- Diagnostics use Shapiro-Wilk (3..5000) per group and Levene; the plan's
+  normality rule (clt_n30 by default) and declared fallbacks decide whether a
+  different method is used.
+- Effect sizes with 95% CIs and Holm-adjusted p-values are produced where the
+  selected method supports them.
 """
 
 from __future__ import annotations

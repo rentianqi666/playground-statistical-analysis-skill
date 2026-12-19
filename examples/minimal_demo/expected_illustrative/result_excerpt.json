@@ -1,0 +1,33 @@
+{
+  "_illustrative": "SYNTHETIC AND ILLUSTRATIVE ONLY. Not a formal fixed-case result. This is a selected excerpt, not the complete result.json; absolute local paths are deliberately omitted.",
+  "case_id": "demo-synthetic",
+  "status": "ok",
+  "analysis_status": "complete",
+  "contract_status": "complete",
+  "verification_status": "passed",
+  "n_rows": 17,
+  "p_value": 0.0001554001554001554,
+  "effect_name": "rank-biserial r",
+  "sample_size": 16,
+  "notes": "Synthetic illustrative demo; the -99 row was declared missing and excluded from the test.",
+  "primary_result": {
+    "id": "RQ1",
+    "test": "Mann-Whitney U test",
+    "method": "mann_whitney_u",
+    "p_raw": 0.0001554001554001554,
+    "n": 16,
+    "group_n": {"A": 8, "B": 8},
+    "effect_size": {
+      "name": "rank-biserial r",
+      "value": -1.0,
+      "ci95": [-1.0, -1.0]
+    }
+  },
+  "data_quality": {
+    "missing_cells": 1,
+    "n_rows_raw": 17
+  },
+  "verification": {
+    "summary": {"total": 39, "pass": 39, "fail": 0, "unverified": 0}
+  }
+}

@@ -1,3 +1,6 @@
-"""Library modules for the rigorous-case-stats skill (kept import-light on purpose)."""
+"""Library modules for the rigorous-case-stats v5 skill."""
 
-__all__ = ["util", "io_data", "clean", "stats_core", "figures", "result"]
+__all__ = [
+    "case_adapter", "plan_schema", "plan_exec", "contract_result", "verify_math",
+    "stats_core", "clean", "figures", "util",
+]

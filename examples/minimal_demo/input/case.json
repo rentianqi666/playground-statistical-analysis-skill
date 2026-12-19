@@ -1,0 +1,7 @@
+{
+  "case_id": "demo-synthetic",
+  "datasets": [
+    {"path": "demo.csv"}
+  ],
+  "missing_codes": [-99]
+}
